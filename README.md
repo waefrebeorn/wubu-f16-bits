@@ -215,4 +215,14 @@ need to see the bits, this is the conversion — and it is proved, not asserted.
 
 ## 9. Licence
 
-Same as the parent project (MIT). Prior art cited above; nothing here is claimed as a new algorithm.
+**WaefreBeorn Umbrella License v3.0** — `SPDX-Identifier: WaefreBeorn-Umbrella-3.0`. The full text is in
+[LICENSE](LICENSE), and it is the master licence for all WaefreBeorn work: free for individuals, small
+businesses, governments, non-profits and education, with the commercial-actor terms set out there.
+
+It is **not** MIT, and an earlier revision of this file said it was — corrected here. The umbrellas's own
+preamble grants anyone the right to adopt the licence for their own work, so there is no conflict in principle
+with anything a reader wants to do with this code.
+
+Third-party position is unchanged and is the reason the licence can be clean: **no code was copied** from the
+prior art in [THIRD_PARTY.md](THIRD_PARTY.md), so no other licence travels with these files. The prior art is
+cited to establish that the technique is old, not to incorporate it.

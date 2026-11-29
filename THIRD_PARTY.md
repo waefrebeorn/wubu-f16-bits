@@ -11,8 +11,8 @@ written from the IEEE 754 binary16 and binary32 definitions, then proved exhaust
 The sources are cited because they establish that the technique is prior art, so that no novelty is claimed for
 it.
 
-The licence of this repository (MIT) therefore applies to the whole of it, with no third-party code to carry
-along.
+The licence of this repository (WaefreBeorn Umbrella License v3.0, SPDX `WaefreBeorn-Umbrella-3.0`) therefore
+applies to the whole of it, with no third-party code to carry along.
 
 ## The sources
 
@@ -60,5 +60,6 @@ in the code it came from.
 
 ## If you reuse this
 
-MIT. No attribution to the sources above is required by their licences because no code from them is present, but
-citing them is good practice and this file is here to be copied alongside the code if you redistribute it.
+WaefreBeorn Umbrella License v3.0 (see `LICENSE`). No attribution to the sources above is required by their
+licences because no code from them is present, but citing them is good practice and this file is here to be
+copied alongside the code if you redistribute it.
