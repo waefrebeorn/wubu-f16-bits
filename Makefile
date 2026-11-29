@@ -32,7 +32,13 @@ demo: tests/f16_oracle
 	@./tests/f16_oracle --bits 7BFF
 	@./tests/f16_oracle --bits 7C00
 
-clean:
-	rm -rf tests/f16_oracle mut
+bench: tools/f16_bench
+	./tools/f16_bench
 
-.PHONY: test mutants demo clean
+tools/f16_bench: tools/f16_bench.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_bench.c
+
+clean:
+	rm -rf tests/f16_oracle mut tools/f16_bench
+
+.PHONY: test mutants demo bench clean

@@ -125,36 +125,46 @@ rounding on every tie where the lower neighbour is odd, which is half of them.
 Subnormals need a different shift (`k = 28 - e` for binary64 input, `13 + shift` for binary32), and the same
 ties-to-even rule. `f16_from_f64_bits` in `tests/f16_oracle.c` shows the binary64 form.
 
-## 5. Is this new? No — and here is what actually is
+## 5. Is this new? No — and the licence section says so too
 
-Published prior art, all well known:
+Published prior art, all well known (licences and what was *not* copied: **[THIRD_PARTY.md](THIRD_PARTY.md)**):
 
-- **"Half to float done quick"**, Fabian Giesen (ryg), 2012 — the bit-manipulation approach, including the
-  table-free and table-based variants, and the floating-point "magic number" trick for the other direction.
-  <https://fgiesen.wordpress.com/2012/03/28/half-to-float-done-quic/>
-- **Imath `half.h`** (Academy Software Foundation) — the long-standing industrial scalar/table implementation,
-  with the same subnormal renormalisation.
-- **`x448/float16`** (Go), **half.sourceforge.net** (C++) — same rules, language ports.
-- **Hardware**: `F16C` `vcvtph2ps`/`vcvtps2ph` on x86, `VCVT.F32.F16` on ARM — correctly rounded, and faster.
+- **"Half to float done quick"**, Fabian Giesen (ryg), 2012 — the bit-manipulation approach in both directions,
+  including the floating-point "magic number" trick for narrowing. No licence stated; read for attribution only.
+- **Imath `half.h`** (Academy Software Foundation, BSD-3-Clause) — the long-standing industrial implementation,
+  same subnormal renormalisation.
+- **`x448/float16`** (Go, MIT), **`half.sourceforge.net`** (C++, zlib-style) — language ports of the same rules.
+- **llama.cpp / ggml** `GGML_FP16_TO_FP32` (MIT) — the production pattern: lookup table on baseline targets,
+  `F16C` when available.
+- **Hardware**: `F16C` `vcvtph2ps`/`vcvtps2ph` (x86), `VCVT.F32.F16` (ARM) — correctly rounded, faster.
 
-So: the **algorithm is classic**. Integer shifts for the normal case, a renormalisation for subnormals, an
-exponent rebias, payload-carrying for NaN — none of that is new, and claiming otherwise would be dishonest.
+The **algorithm is classic**. Integer shifts for the normal case, renormalisation for subnormals, an exponent
+rebias, payload-carrying for NaN — none of it is new, and claiming otherwise would be dishonest. **No code here
+was copied from any of them**; both directions were written from IEEE 754 and proved exhaustively.
 
 What this repository adds is engineering, not mathematics:
 
-1. **Endianness and byte roles in the API.** `HIGH`/`LOW` named by position, byte order stated by the caller,
-   so a big-endian container cannot silently produce plausible-but-wrong numbers. Most implementations take a
-   `uint16_t` and leave the byte order to a comment.
+1. **Endianness and byte roles in the API.** `HIGH`/`LOW` named by position, byte order stated by the caller.
+   This is not a flourish: the engine this came from loaded every scale factor with `memcpy(&d_bits, block, 2)` —
+   host-endian, correct on x86, silently reversed on a big-endian target. **22 such sites** were found and
+   rewritten. That is the honest provenance of the API.
 2. **An exhaustive proof instead of examples.** All 65 536 patterns through the integer path *and* through an
    independent floating-point cross-check that exists only to police it; then all 65 536 through
    `encode(decode(x)) == x`. 131 072 assertions, no sampling.
 3. **Mutation testing of the gate itself.** Three mutants (exponent bias, subnormal offset, round-half-up) must
    be caught. The first version of the test caught two and **missed ties-to-even**, because a round trip of
    exact values never lands on a midpoint — a gate that looked exhaustive but never exercised the rule it was
-   supposed to protect. That finding is the most transferable lesson in this repo, and it is not in the
-   literature: exhaustive coverage of a *domain* is not coverage of a *rule*.
+   supposed to protect. Exhaustive coverage of a *domain* is not coverage of a *rule*.
 4. **The subnormal identity stated as an identity** — `113 - (10 - p) == 103 + p` — so the fast form can be
    adopted without a leap of faith.
+
+### What is *not* claimed
+
+- Not a new algorithm (see above).
+- Not faster than `F16C`.
+- Not a parity guarantee in both directions: **widening is exact** (it assembles the same value); **narrowing is
+  inexact**, because rounding belongs to binary16, not to the method.
+- Not a speedup on typical data: the measured 1.52x comes from a distribution chosen to maximise subnormals.
 
 ## 6. Verification
 
@@ -179,6 +189,15 @@ Directed cases cover the awkward values on purpose: `5.96046448e-08` (smallest s
 The scalar integer path is a handful of instructions per value: a mask, a compare, a `clz`, two shifts, an add,
 an `or`. On a modern core it is a few cycles, fully pipelined, and it does not disturb vector state — which
 matters inside a scalar dequantiser loop where the compiler is already register-pressured.
+
+Measured with `tools/f16_bench.c` (2^22 values, synthetic half-random bit patterns):
+
+    clz form    0.793 ns/value
+    loop form   1.203 ns/value
+    ratio       1.52x
+
+Half-random bits maximise subnormals, which is the loop form's worst case; on real weight scales — almost all
+normal — the two converge, because the normal path is the same two shifts and an add in both.
 
 It is **not faster than `F16C`**. `vcvtph2ps` converts eight values per instruction with a single port, and if
 your data is already in a vector register nothing here will beat it. The repository does not claim otherwise.
