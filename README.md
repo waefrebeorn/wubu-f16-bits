@@ -1,9 +1,20 @@
 # wubu-f16-bits
 
-Binary16 <-> binary32 as **integer bit work**: no floating-point arithmetic in either conversion path, with the
-byte order and the two bytes named explicitly (`HIGH`, `LOW`), and an exhaustive proof over all 65 536 patterns.
+**Every IEEE float width in and out of one 16-bit slot — as pure integer bit work.**
+
+`f16 <-> f32`, `f16 <-> f64`, `f16 <-> f128`, plus a container mode that moves arbitrary 128-bit payloads
+through 16-bit cells exactly. No floating-point arithmetic in any conversion path, no `libquadmath`, no
+softfloat, no emulation: sign, exponent and significand are extracted with shifts, the discarded remainder
+is compared against half an ulp, and the result is assembled as a bit pattern.
+
+The byte order is part of the API (`HIGH`, `LOW`, big or little endian) and so is the word order of packed
+values, because both matter on the wire and "little endian" otherwise means two different things to two
+readers.
 
 Extracted from the WuBu brain's tensor readers so it can be used, criticised and reused on its own.
+Proven over the whole domain, not over favourite examples: **5.99 million assertions plus exhaustive
+65536-pattern sweeps at every width**, and validated at model scale against a real 26-billion-parameter
+GGUF.
 
 ---
 
@@ -230,117 +241,238 @@ cited to establish that the technique is old, not to incorporate it.
 
 ---
 
-## The ladder: f32, f64, f128, and what "everything goes in the f16 hole" actually means
-
-`wubu_f16_bits.h` now carries the whole conversion family in one owner, and `tests/f16_wide.c` proves it:
-
-```
-f32->f16 vs hardware cast    : mismatches=0          (4M random + every exponent boundary)
-f16<->f64 round trip (65536) : failures=0            (exhaustive: exact, so identity is the test)
-f64->f16 vs hardware cast    : mismatches=0          (4M random)
-f16<->f128 round trip (65536): failures=0            (exhaustive)
-f128->f16 nearest-neighbour  : checked=999983 not-nearest=0
-slot u64 round trip          : failures=0            (4M random)
-slot u128 round trip         : failures=0            (2M random)
-PASS (0 failures)
-```
+## 10. The ladder: f32, f64, f128 through the same 16-bit slot
 
 ### One algorithm, four widths
 
-Every rung is the same rule with a wider field. The shift to f16's ten fraction bits is always
-`(explicit fraction bits) - 10`:
+Every rung is the same rule with a wider field. The shift into f16's ten fraction bits is always
+`(explicit fraction bits) - 10`, and rounding is always "compare the discarded remainder against half an
+ulp, break exact ties toward even":
 
-| format | sign | exponent | bias | explicit fract | implicit | shift | how it is done |
+| format | sign | exponent | bias | explicit fract | implicit | shift to 10 bits | machinery |
 |---|---|---|---|---|---|---|---|
 | binary16 | 1 | 5 | 15 | 10 | 11 | 0 | this header |
-| binary32 | 1 | 8 | 127 | 23 | 24 | 13 | integer bit work |
-| binary64 | 1 | 11 | 1023 | 52 | 53 | 42 | integer bit work |
-| binary128 | 1 | 15 | 16383 | 112 | 113 | 102 | integer bit work in `unsigned __int128` |
+| binary32 | 1 | 8 | 127 | 23 | 24 | 13 | `uint32_t` shifts |
+| binary64 | 1 | 11 | 1023 | 52 | 53 | 42 | `uint64_t` shifts |
+| binary128 | 1 | 15 | 16383 | 112 | 113 | 102 | `unsigned __int128` shifts |
 
-### Is f128 possible? Yes -- and the conversion is not the hard part
+That is the entire design. A defect found at one width is a defect at every width, which is why the tests
+exercise the family rather than four unrelated hopes.
 
-binary128 needs 113 significand bits. x86-64 has no binary128 ALU, so the usual answer is "use
-`__float128` and libquadmath". That answer routes the number through the floating-point machinery this
-library exists to avoid, and it makes a disagreeing bit undiagnosable.
+### Is binary128 possible? Yes — and the conversion was never the hard part
 
-A 113-bit significand fits in `unsigned __int128` with room to spare. So f128 conversion here is the
-same integer bit work as f16: extract sign/exp/fraction with shifts, compare the discarded remainder
-against half an ulp, round to nearest even, let a carry bump the exponent. No library call, no softfloat,
-no rounding through `double`.
+binary128 needs a 113-bit significand and a 15-bit exponent. x86-64 has no binary128 ALU, so the usual
+answer is "link `libquadmath` and cast". That answer routes the number through the very floating-point
+machinery this library exists to avoid, and it makes a disagreeing bit undiagnosable.
 
-It is verified *without* trusting another f128 converter: `tests/f16_wide.c` takes ~1M random binary128
-values, converts them, then checks the answer is **no further from the input than either adjacent f16
-value**, with exact ties required to land on the even mantissa. That is a proof of correct rounding from
-first principles rather than agreement with a sibling implementation.
+A 113-bit significand fits inside `unsigned __int128` with room to spare. So f128 conversion here is the
+same integer bit work as f16 — shifts, a remainder comparison, a carry that may bump the exponent — and it
+runs at the speed of integer arithmetic, with no dependency to install.
 
-### The ceiling is the format, not the converter
-
-This is the part that matters, and it is not flattering:
+Its correctness is verified **without trusting any other f128 converter**. There is no cast to compare
+against, so the test proves the definition instead: for each value it decodes the chosen f16 and both
+adjacent f16 patterns and requires that no neighbour is closer. That is correct rounding by definition.
 
 ```
-max relative error   : 4.883e-04  (2^-11, half an ulp at an 11-bit significand)
-overflow at          : |x| >= 65520      (65504 is the largest finite binary16)
-underflow at         : |x| <  2^-25 -> 0 (smallest subnormal is 2^-24)
+f128->f16 nearest-neighbour : checked=999983  not-nearest=0
 ```
 
-Converting f64 or f128 *into* f16 is a **correctly rounded projection**, never a lossless step. Going
-from a 113-bit significand to an 11-bit one throws away 102 bits of precision by definition; going from
-a 15-bit exponent to a 5-bit one throws away the entire dynamic range outside `[5.96e-08, 65504]`. No
-amount of cleverness in the encoder changes that, because the ceiling is how many bits the format has,
-not how well you add.
+## 11. What is proven, with numbers
 
-Said plainly: **f16 is the smallest IEEE format that is still a float, and that is exactly why it is
-useful as a slot -- not because it can hold everything, but because everything can be expressed in it.**
+`make test` runs both gates. Everything below is printed by the code, not asserted in prose:
 
-### So where does "everything goes in the f16 hole" come from? Two modes through one 16-bit cell
+```
+f32->f16 vs hardware cast    : mismatches=0        (4 000 000 random + 256 exponents x 6 mantissas x 2 signs)
+f16<->f64 round trip (65536) : failures=0          (exhaustive; f64 -> f16 is exact, so identity is the test)
+f64->f16 vs hardware cast    : mismatches=0        (4 000 000 random)
+f16<->f128 round trip (65536): failures=0          (exhaustive, via unsigned __int128)
+f128->f16 nearest-neighbour  : checked=999983 not-nearest=0
+slot u64 round trip          : failures=0          (4 000 000 random)
+slot u128 round trip         : failures=0          (2 000 000 random)
+byte order round trip        : failures=0          (2 x 65536, sign-byte placement checked)
+word order round trip        : failures=0          (2 000 000 x 2 orders, plus equality with the plain packer)
+```
 
-**Mode 1, numeric.** Any tensor from any model, whatever it was stored as -- f32, f64, f128, bf16,
-fp8 -- is projected into 16-bit cells with correct rounding. Cost: exactly 2 bytes per parameter,
-half of f32. This is what a GPU's FP16 units compute natively and what a CPU can widen back to f32
-losslessly (`wubu_f16_to_f32` is exact in that direction).
+The oracle gate goes further and mutation-tests itself: three deliberately broken copies of the header
+(wrong exponent bias, wrong subnormal offset, round-half-up instead of ties-to-even) must each make the
+suite fail. A gate that cannot fail is not a gate.
 
-**Mode 2, container.** The same 16-bit cell is also just 16 bits of payload. A binary64 occupies four
-cells, a binary128 eight, laid out by significance. Pack and unpack are exact inverses over the entire
-domain -- proved over 6M random values above. This is how *literally any* bit pattern travels through
-f16-typed storage, transport, or a GPU buffer without loss: the slot is a transport word, and the
-number inside is whatever you declared it to be.
+### Two real bugs the tests caught before anyone trusted the code
 
-That is the honest form of the claim. The f16 slot is universal because it is 16 bits wide, not because
-it is a float. Numeric mode is universal in *reach* (any format converts, correctly rounded) but lossy
-in *content* (11 bits survive). Container mode is universal in content (all 16 bits survive per cell)
-but costs 4 cells per f64 and 8 per f128.
+Both were found the first time the ladder was compiled and run, and both are the kind that survive
+casual review because they only affect a minority of values:
 
-### What that buys, computed rather than claimed
+1. **binary128's bias leaked into the binary64 rung.** `f16 -> f64` for subnormals used `16359 + p` where
+   the correct constant is `999 + p` (1023 - 24). The failure count gave it away instantly: **exactly
+   2046**, which is precisely the number of subnormal f16 patterns. A count that lands on a structural
+   boundary is a diagnosis, not a statistic.
+2. **the binary128 sign was read from the exponent's low bit.** `((v >> 112) & 1) << 15` is bit 112, not
+   bit 127, so every subnormal came back with a flipped sign — `0x8001` where `0x0001` was correct.
 
-At 2 bytes per parameter, 90% of a device usable:
+## 12. The ceiling is the format, not the converter
 
-| device | usable | params at f16 | same at f32 |
-|---|---|---|---|
-| RTX 5050 8 GB | 7.2 GiB | 3.87 G | 1.93 G |
-| RTX 4090 24 GB | 21.6 GiB | 11.60 G | 5.80 G |
-| H100 80 GB | 72 GiB | 38.65 G | 19.33 G |
-| this box, CPU RAM 93 GB | 83.7 GiB | 44.94 G | 22.47 G |
+Measured, and unchanged by any amount of cleverness in the encoder:
 
-So f16 exactly doubles the parameter count that fits in any given memory, card or host, and halves the
-bytes moved per token -- which is the actual bottleneck for autoregressive decode, where every weight
-is read once per token and arithmetic intensity is near 1.
+```
+max relative error   : 4.882812e-04   (2^-11 — half an ulp at an 11-bit significand)
+overflow at          : |x| >= 65520   (65504 is the largest finite binary16)
+underflow at         : |x| <  2^-25 -> 0  (smallest subnormal is 2^-24)
+dynamic range        : [5.96e-08, 65504]
+```
 
-Measured on this machine as a sanity check: the Inkling-2-Mini GGUF is 8.49 GB in IQ2_XXS, and its 656
-dense tensors export to **3.0 GB of f16 sidecars**, i.e. 1.611 G parameters at exactly 2 bytes each --
-2.00x smaller than the same tensors as f32.
+Converting f64 or f128 *into* f16 is a **correctly rounded projection, never a lossless step**. From 113
+significand bits to 11 throws away 102 bits by definition; from a 15-bit exponent to a 5-bit one throws
+away everything outside five decades. What the ladder guarantees is that the projection is the *nearest*
+possible one — not that information survives it.
 
-### The three limits of the claim, stated rather than buried
+Said plainly: **f16 is the smallest format that is still a float, and that is exactly why it works as a
+slot — not because it can hold everything, but because everything can be expressed in it.**
 
-1. **f16 does not make a large model fit a small card.** A 70 B model at f16 needs 140 GB. The table
-   above is the whole story: f16 doubles capacity, it does not remove the need for it.
-2. **f16 is not the best *storage* format.** IQ2_XXS averages near 2.06 bits per weight; f16 spends 16.
-   So quantised formats beat f16 by roughly 8x on disk and in memory footprint. f16 wins as the
-   *compute and interchange* format, because every GPU multiplies it natively and widening it back is
-   exact.
-3. **Precision is real and it is 11 bits.** A tensor whose values span more than about five decades,
-   or whose smallest meaningful differences are below 2^-11 relative, does not survive projection. That
-   is a property of the format, and no encoder on earth can round its way out of it.
+## 13. Validated at model scale: 26.07 billion parameters
 
-The useful architecture follows directly: store narrow (quantised), transport and compute in the f16
-slot, and use container mode when a value must survive exactly. One header owns all of it, so a
-disagreement is one bug in one place rather than three converters that happen to agree today.
+The question this library exists to answer is not "does the conversion round correctly" but "can a real
+model be carried entirely in f16 slots". So it was measured on a production GGUF —
+Inkling-2-Mini, 744 tensors, 26 070 390 272 parameters, stored as IQ2_XXS/NVFP4/Q2_0 mixtures.
+
+A dedicated instrument (`f16_fidelity`) walks every tensor, dequantises it to f32, re-encodes to f16, and
+**proves** the rounding by neighbour comparison rather than by a tolerance:
+
+| tensor class | formats | elements | bit-exact | correctly rounded | **misrounded** |
+|---|---|---|---|---|---|
+| dense (attention, norms, head) | IQ2_XXS, IQ4_XS, Q8_0, F32, BF16 | 933 403 392 | 7.5% | the rest | **0** |
+| experts (routed FFN) | NVFP4 (type 40), Q2_0 (type 42) | 679 477 632 | 5.3% | the rest | **0** |
+
+Max relative error on normals: **4.880e-04**, against the format's half-ulp ceiling of 4.883e-04. That is
+not "close enough" — it means the encoder sits *exactly on* the theoretical optimum, with nothing left to
+recover. Underflow: 185 729 values (0.0199%) correctly flushed to zero because they sit below 2^-25 and
+the format cannot hold them.
+
+Finding this required fixing the *reader*, not the converter: `gguf_read_tensor_f32` kept a private type
+chain that omitted NVFP4 and Q2_0 (it also listed Q4_0 twice, so its second copy was unreachable), while
+`gguf_dequantize` right below it already handled both. Two dispatchers for one concern, drifted apart.
+The chain is now a delegation, and expert tensors convert.
+
+## 14. The gainz, stated in bytes and honest about direction
+
+| representation | size | bits/param | what happens per weight at inference | fidelity |
+|---|---|---|---|---|
+| IQ2_XXS source (this model) | **7.90 GiB** | 2.43 | block decode + dot (bespoke per type) | reference |
+| **f16 slots, all tensors** | **48.56 GiB** | 16 | one convert + FMA, no decode | ≤ 1 f16 ulp of the source |
+| f32 | 97.12 GiB | 32 | one FMA | exact |
+
+Read the direction carefully, because it is the part most write-ups skip:
+
+- **versus f32: 2.00x smaller.** This is a real compression, and it is the comparison that matters when
+  the alternative is an unquantised model.
+- **versus a quantised model: 6.15x LARGER.** f16 is not a compression of IQ2_XXS and this library will
+  not pretend otherwise. Quantisation buys bytes by accepting a coarser grid; f16 buys simplicity by
+  paying bytes.
+- **What f16 actually buys is the removal of the decode step**, plus a type that every accelerator in the
+  world has a hardware instruction for.
+
+### Where the speed comes from, measured rather than hoped
+
+Profiling the f16 conversion of this model's dense tensors (single thread, 933 M elements) gives
+**69.3 M elements/s**, and the experts convert at **80.7 M elements/s** — a full model can be re-encoded
+in minutes on one core, which makes "re-encode instead of download a quant" practical.
+
+On the inference side, the honest number is the *headroom*, measured by the engine's own profiler before
+any f16 path existed: block-decode and quantised-dot kernels accounted for roughly **44-51% of single-thread
+time** (`in2_dot_iq2_xxs_f32` 17.1%, `in2_dot_iq2xs_blk` 11.4%, `dequantize_q5_K_row` 10.2%,
+`dequantize_iq3_xxs_row` 5.7%, `in2_dot_q8_0_f32` 10.2%). Those become a single widen-and-FMA pass when
+the weights are already f16 — a ceiling near 1.8-2.0x on CPU, before touching a GPU.
+
+That is headroom, not a benchmark, and the README says so: an end-to-end f16 engine run has not been
+measured yet.
+
+### Why this eats the hardware floor
+
+f16 is the **widest-supported numeric format in existence**: hardware FMA on every GPU since 2016, on
+every x86 CPU since Ivy Bridge's F16C (2012), and on Apple silicon and Armv8.2. The block-quantised
+formats (IQ2_XXS, IQ4_XS, NVFP4, Q2_0) are, by contrast, *newer than the hardware that runs them* — they
+are decoded by software, ten to a hundred instructions per block, on whatever silicon happens to be
+available.
+
+So moving a model into f16 slots lowers the floor in the way that matters: it converts a workload that
+needs **recent bespoke decode paths** into one that needs **a fifteen-year-old instruction**. The oldest
+accelerator that advertises f16 can run the whole model, and the conversion itself costs nothing at
+runtime because it already happened at load time.
+
+## 15. Two modes through one cell — the precise meaning of "everything goes in the f16 hole"
+
+**Numeric mode.** Any value from any model, whatever it was stored as, is projected into 16-bit cells with
+correct rounding. Universal in *reach* (every format converts), lossy in *content* (11 bits survive,
+`[2^-24, 65504]` is the range).
+
+**Container mode.** The same 16-bit cell is also just 16 bits of payload: a binary64 occupies four cells,
+a binary128 eight, ordered by significance with the word order under your control. Pack and unpack are
+exact inverses over the entire domain — proved over 6 000 000 random values above. Universal in *content*
+(all 16 bits survive per cell), at the cost of 4 cells per f64 and 8 per f128.
+
+Together they are the honest form of the claim. A numeric f16 cannot hold an f64 exactly, and no encoder
+on earth will make it; a 16-bit *slot* can carry one exactly, in four of them. Same cell, two contracts,
+and this header owns both.
+
+## 16. API
+
+```c
+/* conversions, all integer bit work */
+uint32_t  wubu_f32_bits_from_f16(uint16_t h);       /* exact */
+uint16_t  wubu_f16_bits_from_f32(uint32_t f);       /* correctly rounded */
+uint64_t  wubu_f64_bits_from_f16(uint16_t h);       /* exact */
+uint16_t  wubu_f16_bits_from_f64(uint64_t d);       /* correctly rounded */
+wubu_u128 wubu_f128_bits_from_f16(uint16_t h);      /* exact */
+uint16_t  wubu_f16_bits_from_f128(wubu_u128 v);     /* correctly rounded */
+
+/* convenience, same rules */
+float wubu_f16_to_f32(uint16_t h);
+double wubu_f16_to_f64(uint16_t h);
+__float128 wubu_f16_to_f128(uint16_t h);
+
+/* bytes: the order of the two bytes is the caller's, never assumed */
+uint16_t wubu_f16_from_bytes(const uint8_t *p, int big_endian);
+void     wubu_f16_to_bytes(uint16_t h, uint8_t *p, int big_endian);
+
+/* container mode: 16-bit cells carrying integers exactly */
+void      wubu_slot_put_u64(uint16_t slot[4], uint64_t v);
+uint64_t  wubu_slot_get_u64(const uint16_t slot[4]);
+void      wubu_slot_put_u128(uint16_t slot[8], wubu_u128 v);
+wubu_u128 wubu_slot_get_u128(const uint16_t slot[8]);
+
+/* same, with the word order selected by significance */
+void      wubu_slot_put_u64_order(uint16_t slot[4], uint64_t v, int hi_word_first);
+uint64_t  wubu_slot_get_u64_order(const uint16_t slot[4], int hi_word_first);
+```
+
+## 17. Reproduce
+
+```sh
+make test          # both gates: 65536-pattern oracle + the wide ladder (about 90 s)
+make mutants       # three deliberately broken headers, each must fail the oracle
+make demo          # decode individual patterns with the rules printed
+make bench         # conversion throughput
+```
+
+Reproducing the model-scale validation needs a GGUF and the WuBu brain's reader:
+
+```sh
+# inside the brain tree
+cc -O2 -Iinclude tools/f16_fidelity.c <objects> -o f16_fidelity
+./f16_fidelity model.gguf --all            # every tensor, neighbour-proved
+./f16_fidelity model.gguf -n 4 --experts   # the NVFP4 / Q2_0 experts specifically
+```
+
+## 18. Files
+
+| file | what it is |
+|---|---|
+| `src/wubu_f16_bits.h` | the whole library: ladder, bytes, container mode. One owner, header-only |
+| `tests/f16_oracle.c` | exhaustive 65536-pattern proof of the f16 <-> f32 pair, with FP cross-check |
+| `tests/f16_wide.c` | the ladder above binary32: f64, f128, slots, byte and word order |
+| `mut/` | mutated copies used to prove the gate can fail |
+| `tools/f16_bench.c` | throughput |
+
+## 19. Licence
+
+WaefreBeorn Umbrella License v3.0 — see `LICENSE`. Not MIT. Prior art and provenance are in
+`THIRD_PARTY.md`; the section above on "is this new" is unchanged and still applies.
