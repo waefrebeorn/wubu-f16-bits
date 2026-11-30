@@ -1,11 +1,16 @@
 CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra
 
-test: tests/f16_oracle
+test: tests/f16_oracle tests/f16_wide
 	./tests/f16_oracle --selftest
+	./tests/f16_wide
 
 tests/f16_oracle: tests/f16_oracle.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -o $@ tests/f16_oracle.c -lm
+
+# The ladder above binary32: f64 and f128, plus the slot container mode.
+tests/f16_wide: tests/f16_wide.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -o $@ tests/f16_wide.c -lm
 
 # A gate that cannot fail is not a gate: each mutant must make the exhaustive test fail.
 # Mutant sources live under mut/ so that ../src/wubu_f16_bits.h resolves exactly as it does for the real test.
@@ -39,6 +44,6 @@ tools/f16_bench: tools/f16_bench.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_bench.c
 
 clean:
-	rm -rf tests/f16_oracle mut tools/f16_bench
+	rm -rf tests/f16_oracle tests/f16_wide mut tools/f16_bench
 
 .PHONY: test mutants demo bench clean

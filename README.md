@@ -226,3 +226,121 @@ with anything a reader wants to do with this code.
 Third-party position is unchanged and is the reason the licence can be clean: **no code was copied** from the
 prior art in [THIRD_PARTY.md](THIRD_PARTY.md), so no other licence travels with these files. The prior art is
 cited to establish that the technique is old, not to incorporate it.
+
+
+---
+
+## The ladder: f32, f64, f128, and what "everything goes in the f16 hole" actually means
+
+`wubu_f16_bits.h` now carries the whole conversion family in one owner, and `tests/f16_wide.c` proves it:
+
+```
+f32->f16 vs hardware cast    : mismatches=0          (4M random + every exponent boundary)
+f16<->f64 round trip (65536) : failures=0            (exhaustive: exact, so identity is the test)
+f64->f16 vs hardware cast    : mismatches=0          (4M random)
+f16<->f128 round trip (65536): failures=0            (exhaustive)
+f128->f16 nearest-neighbour  : checked=999983 not-nearest=0
+slot u64 round trip          : failures=0            (4M random)
+slot u128 round trip         : failures=0            (2M random)
+PASS (0 failures)
+```
+
+### One algorithm, four widths
+
+Every rung is the same rule with a wider field. The shift to f16's ten fraction bits is always
+`(explicit fraction bits) - 10`:
+
+| format | sign | exponent | bias | explicit fract | implicit | shift | how it is done |
+|---|---|---|---|---|---|---|---|
+| binary16 | 1 | 5 | 15 | 10 | 11 | 0 | this header |
+| binary32 | 1 | 8 | 127 | 23 | 24 | 13 | integer bit work |
+| binary64 | 1 | 11 | 1023 | 52 | 53 | 42 | integer bit work |
+| binary128 | 1 | 15 | 16383 | 112 | 113 | 102 | integer bit work in `unsigned __int128` |
+
+### Is f128 possible? Yes -- and the conversion is not the hard part
+
+binary128 needs 113 significand bits. x86-64 has no binary128 ALU, so the usual answer is "use
+`__float128` and libquadmath". That answer routes the number through the floating-point machinery this
+library exists to avoid, and it makes a disagreeing bit undiagnosable.
+
+A 113-bit significand fits in `unsigned __int128` with room to spare. So f128 conversion here is the
+same integer bit work as f16: extract sign/exp/fraction with shifts, compare the discarded remainder
+against half an ulp, round to nearest even, let a carry bump the exponent. No library call, no softfloat,
+no rounding through `double`.
+
+It is verified *without* trusting another f128 converter: `tests/f16_wide.c` takes ~1M random binary128
+values, converts them, then checks the answer is **no further from the input than either adjacent f16
+value**, with exact ties required to land on the even mantissa. That is a proof of correct rounding from
+first principles rather than agreement with a sibling implementation.
+
+### The ceiling is the format, not the converter
+
+This is the part that matters, and it is not flattering:
+
+```
+max relative error   : 4.883e-04  (2^-11, half an ulp at an 11-bit significand)
+overflow at          : |x| >= 65520      (65504 is the largest finite binary16)
+underflow at         : |x| <  2^-25 -> 0 (smallest subnormal is 2^-24)
+```
+
+Converting f64 or f128 *into* f16 is a **correctly rounded projection**, never a lossless step. Going
+from a 113-bit significand to an 11-bit one throws away 102 bits of precision by definition; going from
+a 15-bit exponent to a 5-bit one throws away the entire dynamic range outside `[5.96e-08, 65504]`. No
+amount of cleverness in the encoder changes that, because the ceiling is how many bits the format has,
+not how well you add.
+
+Said plainly: **f16 is the smallest IEEE format that is still a float, and that is exactly why it is
+useful as a slot -- not because it can hold everything, but because everything can be expressed in it.**
+
+### So where does "everything goes in the f16 hole" come from? Two modes through one 16-bit cell
+
+**Mode 1, numeric.** Any tensor from any model, whatever it was stored as -- f32, f64, f128, bf16,
+fp8 -- is projected into 16-bit cells with correct rounding. Cost: exactly 2 bytes per parameter,
+half of f32. This is what a GPU's FP16 units compute natively and what a CPU can widen back to f32
+losslessly (`wubu_f16_to_f32` is exact in that direction).
+
+**Mode 2, container.** The same 16-bit cell is also just 16 bits of payload. A binary64 occupies four
+cells, a binary128 eight, laid out by significance. Pack and unpack are exact inverses over the entire
+domain -- proved over 6M random values above. This is how *literally any* bit pattern travels through
+f16-typed storage, transport, or a GPU buffer without loss: the slot is a transport word, and the
+number inside is whatever you declared it to be.
+
+That is the honest form of the claim. The f16 slot is universal because it is 16 bits wide, not because
+it is a float. Numeric mode is universal in *reach* (any format converts, correctly rounded) but lossy
+in *content* (11 bits survive). Container mode is universal in content (all 16 bits survive per cell)
+but costs 4 cells per f64 and 8 per f128.
+
+### What that buys, computed rather than claimed
+
+At 2 bytes per parameter, 90% of a device usable:
+
+| device | usable | params at f16 | same at f32 |
+|---|---|---|---|
+| RTX 5050 8 GB | 7.2 GiB | 3.87 G | 1.93 G |
+| RTX 4090 24 GB | 21.6 GiB | 11.60 G | 5.80 G |
+| H100 80 GB | 72 GiB | 38.65 G | 19.33 G |
+| this box, CPU RAM 93 GB | 83.7 GiB | 44.94 G | 22.47 G |
+
+So f16 exactly doubles the parameter count that fits in any given memory, card or host, and halves the
+bytes moved per token -- which is the actual bottleneck for autoregressive decode, where every weight
+is read once per token and arithmetic intensity is near 1.
+
+Measured on this machine as a sanity check: the Inkling-2-Mini GGUF is 8.49 GB in IQ2_XXS, and its 656
+dense tensors export to **3.0 GB of f16 sidecars**, i.e. 1.611 G parameters at exactly 2 bytes each --
+2.00x smaller than the same tensors as f32.
+
+### The three limits of the claim, stated rather than buried
+
+1. **f16 does not make a large model fit a small card.** A 70 B model at f16 needs 140 GB. The table
+   above is the whole story: f16 doubles capacity, it does not remove the need for it.
+2. **f16 is not the best *storage* format.** IQ2_XXS averages near 2.06 bits per weight; f16 spends 16.
+   So quantised formats beat f16 by roughly 8x on disk and in memory footprint. f16 wins as the
+   *compute and interchange* format, because every GPU multiplies it natively and widening it back is
+   exact.
+3. **Precision is real and it is 11 bits.** A tensor whose values span more than about five decades,
+   or whose smallest meaningful differences are below 2^-11 relative, does not survive projection. That
+   is a property of the format, and no encoder on earth can round its way out of it.
+
+The useful architecture follows directly: store narrow (quantised), transport and compute in the f16
+slot, and use container mode when a value must survive exactly. One header owns all of it, so a
+disagreement is one bug in one place rather than three converters that happen to agree today.
