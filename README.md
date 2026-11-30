@@ -340,12 +340,19 @@ A dedicated instrument (`f16_fidelity`) walks every tensor, dequantises it to f3
 | tensor class | formats | elements | bit-exact | correctly rounded | **misrounded** |
 |---|---|---|---|---|---|
 | dense (attention, norms, head) | IQ2_XXS, IQ4_XS, Q8_0, F32, BF16 | 933 403 392 | 7.5% | the rest | **0** |
-| experts (routed FFN) | NVFP4 (type 40), Q2_0 (type 42) | 679 477 632 | 5.3% | the rest | **0** |
+| experts (routed FFN) | Q2_0 (type 42), NVFP4 (type 40) | 339 738 880 | coarse grid, mostly bit-exact after decode | the rest | **0** |
 
-Max relative error on normals: **4.880e-04**, against the format's half-ulp ceiling of 4.883e-04. That is
+Max relative error on normals: **4.880e-04** (dense) and **4.466e-04** (experts), against the format's half-ulp ceiling of 4.883e-04. That is
 not "close enough" — it means the encoder sits *exactly on* the theoretical optimum, with nothing left to
 recover. Underflow: 185 729 values (0.0199%) correctly flushed to zero because they sit below 2^-25 and
 the format cannot hold them.
+
+**A trap worth recording, because it produced a wrong number first.** The first expert run reported 340 M
+elements converted with zero misrounding — but the tool linked prebuilt `build/*.o`, and `gguf_reader.o`
+there predated the reader fix, so type 42 was still refused and the "4 tensors scanned" were the ones the
+old code happened to support. Recompiling that object and re-running is what actually proves it: the run
+above is the rebuilt one, with `unsupported=0` and `blk.0.ffn_down_exps.weight` (339 738 624 elements, type
+42) listed explicitly. A stale object looks exactly like a passing test.
 
 Finding this required fixing the *reader*, not the converter: `gguf_read_tensor_f32` kept a private type
 chain that omitted NVFP4 and Q2_0 (it also listed Q4_0 twice, so its second copy was unreachable), while
@@ -373,7 +380,7 @@ Read the direction carefully, because it is the part most write-ups skip:
 ### Where the speed comes from, measured rather than hoped
 
 Profiling the f16 conversion of this model's dense tensors (single thread, 933 M elements) gives
-**69.3 M elements/s**, and the experts convert at **80.7 M elements/s** — a full model can be re-encoded
+**69.3 M elements/s**, and a 340 M-element type-42 expert tensor converts at **155.5 M elements/s** — a full model can be re-encoded
 in minutes on one core, which makes "re-encode instead of download a quant" practical.
 
 On the inference side, the honest number is the *headroom*, measured by the engine's own profiler before
