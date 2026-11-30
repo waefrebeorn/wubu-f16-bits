@@ -389,8 +389,24 @@ time** (`in2_dot_iq2_xxs_f32` 17.1%, `in2_dot_iq2xs_blk` 11.4%, `dequantize_q5_K
 `dequantize_iq3_xxs_row` 5.7%, `in2_dot_q8_0_f32` 10.2%). Those become a single widen-and-FMA pass when
 the weights are already f16 — a ceiling near 1.8-2.0x on CPU, before touching a GPU.
 
-That is headroom, not a benchmark, and the README says so: an end-to-end f16 engine run has not been
-measured yet.
+One part of that is now measured rather than projected. A dedicated benchmark runs the same FMA loop over
+the same real weights twice — once reading an f32 array, once widening f16 with `vcvtph2ps` — so the only
+difference is bytes moved per weight (`blk.0.attn_q.weight`, 7 077 888 elements, 200 passes):
+
+```
+path A  f32 array loaded        : 1.617 ms/pass   0.23 ns/element
+path B  f16 widened + FMA       : 1.246 ms/pass   0.18 ns/element
+speedup                          : 1.30x
+dot agreement                    : rel = 3.589e-04   (inside the half-ulp ceiling of 4.883e-04)
+```
+
+**1.30x is the bandwidth saving alone** — path A there starts from an array that is already f32, so it pays
+no decode at all. The decode removal is a separate, larger effect that the engine's own profile sizes at
+44-51% of single-thread time. Together they bound the ceiling near 2x, and the 1.30x half of it is a
+measurement, not an estimate.
+
+Still unmeasured, and said plainly: an end-to-end f16 engine run. The arithmetic and the profile shares are
+measured; the whole pipeline is not.
 
 ### Why this eats the hardware floor
 
