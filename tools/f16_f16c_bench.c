@@ -54,6 +54,25 @@ static float dot_f32(const float *row)
     return _mm_cvtss_f32(lo);
 }
 
+/* D: the library helper (wubu_f16_widen8) in the same loop: proves the new public API is not a regression */
+static float dot_f16_lib(const uint16_t *row)
+{
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int k = 0; k < K; k += 16) {
+        float f0[8], f1[8];
+        wubu_f16_widen8(row + k, f0);
+        wubu_f16_widen8(row + k + 8, f1);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(f0), _mm256_loadu_ps(g_x + k), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(f1), _mm256_loadu_ps(g_x + k + 8), a1);
+    }
+    a0 = _mm256_add_ps(a0, a1);
+    __m128 lo = _mm256_castps256_ps128(a0), hi = _mm256_extractf128_ps(a0, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+
 /* B: one vcvtph2ps per 8 weights (half the bytes), FMA into f32 accumulators */
 static float dot_f16_widen(const uint16_t *row)
 {
@@ -106,7 +125,7 @@ int main(int argc, char **argv)
            r0, r1, fabs((double) r0 - (double) r1) / fabs((double) r0));
 
     const int reps = 20;
-    double best_a = 1e9, best_b = 1e9;
+    double best_a = 1e9, best_b = 1e9, best_d = 1e9;
     volatile float sink = 0;
     for (int r = 0; r < reps; ++r) {
         t0 = now();
@@ -116,6 +135,10 @@ int main(int argc, char **argv)
         t0 = now();
         for (int m = 0; m < M; ++m) sink += dot_f16_widen(g_w16 + (size_t) m * K);
         dt = now() - t0; if (dt < best_b) best_b = dt;
+
+        t0 = now();
+        for (int m = 0; m < M; ++m) sink += dot_f16_lib(g_w16 + (size_t) m * K);
+        dt = now() - t0; if (dt < best_d) best_d = dt;
     }
 
     const double gw = (double) M * K;
@@ -124,6 +147,8 @@ int main(int argc, char **argv)
            best_a * 1e3, gw * 4 / best_a / 1e9, gw / best_a / 1e9);
     printf("B f16 slots, vcvtph2ps in-loop: %8.3f ms  %7.1f GB/s  %6.2f G weights/s   %.2fx\n",
            best_b * 1e3, gw * 2 / best_b / 1e9, gw / best_b / 1e9, best_a / best_b);
+    printf("D library wubu_f16_widen8   : %8.3f ms  %7.1f GB/s  %6.2f G weights/s   %.2fx\n",
+           best_d * 1e3, gw * 2 / best_d / 1e9, gw / best_d / 1e9, best_a / best_d);
     printf("pack (vcvtps2ph)              : %8.1f M elem/s (one-off, at load time)\n",
            gw / pack_s / 1e6);
     printf("sink %g\n", (double) sink);

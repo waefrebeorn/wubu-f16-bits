@@ -66,10 +66,29 @@ __global__ void mv_f16_f32acc(const __half *__restrict__ w, const __half *__rest
     y[r] = acc;
 }
 
+/* ---- int8 plexing: DP4A packs FOUR int8 per lane and dots them in one instruction (IDP.4A on sm_120,
+ * 0.50 ops/cycle with a 2-cycle issue interval per the microarch characterisation). Two MACs per cycle per lane,
+ * the same rate as HFMA2 -- but the weights are 8 bits, a quarter of what f32 needs. */
+__global__ void mv_i8_dp4a(const signed char *__restrict__ w, const signed char *__restrict__ x,
+                           float *__restrict__ y, int rows)
+{
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const char4 *wr = (const char4 *) (w + (size_t) r * K);
+    const char4 *xr = (const char4 *) x;
+    int acc = 0;
+    for (int k = 0; k < K / 4; ++k) acc = __dp4a(wr[k], xr[k], acc);
+    y[r] = (float) acc;
+}
+
 /* ---- batched (N tokens) via tensor cores: C[M,N] = A[M,K] * B[K,N], A f16, accumulate f32 ----
  * wmma 16x16x16 tiles, fp16 inputs, fp32 accumulation: the "fast f16 tensor hole" proper. */
 #include <mma.h>
 using namespace nvcuda;
+/* Reference tensor-core kernel: one warp, one 16x16 output tile, wmma straight from global memory. No shared-memory
+ * staging and no A-tile reuse across N tiles, so it re-reads A for every N tile and lands near 6 TFLOP/s -- a FLOOR,
+ * not the part's ceiling. A tiled/staged kernel would be several times faster; this one exists to prove the path
+ * works and to measure how the shape scales with batch, and the number is reported with that limit attached. */
 __global__ void gemm_tc_f16(const __half *__restrict__ A, const __half *__restrict__ B, float *__restrict__ C, int N)
 {
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
@@ -123,13 +142,23 @@ int main(void)
     CK(cudaMemcpy(dX32, hX, K * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dX16, hX16, K * sizeof(__half), cudaMemcpyHostToDevice));
 
+    signed char *dWi8, *dXi8;
+    CK(cudaMalloc(&dWi8, (size_t) M * K));
+    CK(cudaMalloc(&dXi8, K));
+    {   signed char *w8 = (signed char *) malloc((size_t) M * K), *x8 = (signed char *) malloc(K);
+        for (size_t i = 0; i < (size_t) M * K; ++i) w8[i] = (signed char) (int) lrintf(hW[i] * 127.0f);
+        for (int i = 0; i < K; ++i) x8[i] = (signed char) (int) lrintf(hX[i] * 127.0f);
+        CK(cudaMemcpy(dWi8, w8, (size_t) M * K, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dXi8, x8, K, cudaMemcpyHostToDevice));
+        free(w8); free(x8); }
+
     const int blocks = (M + 127) / 128, thr = 128, reps = 300;
 
     /* cudaEvent, not host clocks: the previous version timed launch overhead and reported 50 TB/s, which is
      * physically impossible on this part (224 GB/s HBM). A number that cannot be true is not a measurement. */
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    double best_a = 1e9, best_b = 1e9, best_c = 1e9;
+    double best_a = 1e9, best_b = 1e9, best_c = 1e9, best_i = 1e9;
     for (int warm = 0; warm < 5; ++warm) { mv_f32<<<blocks, thr>>>(dW32, dX32, dY32, M); }
     CK(cudaGetLastError());
     CK(cudaDeviceSynchronize());
@@ -148,6 +177,11 @@ int main(void)
         mv_f16_hfma2<<<blocks, thr>>>(dW16, dX16, dY32, M);
         CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
         CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_c) best_c = ms;
+
+        CK(cudaEventRecord(e0));
+        mv_i8_dp4a<<<blocks, thr>>>(dWi8, dXi8, dY32, M);
+        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_i) best_i = ms;
     }
 
     const double macs = (double) M * K;
@@ -159,28 +193,40 @@ int main(void)
     printf("  f16 weights, HFMA2 (packed)   : %.4f ms  %.1f GB/s  %.1f GFLOP/s   %.2fx\n",
            best_c, macs * 2 / best_c / 1e6, 2 * macs / best_c / 1e9, best_a / best_c);
 
-    const int N = 64;
-    __half *hB = (__half *) malloc((size_t) K * N * sizeof(__half));
-    for (size_t i = 0; i < (size_t) K * N; ++i) { s = s * 1664525u + 1013904223u; hB[i] = __float2half((float) (s >> 8) / (float) (1u << 24) - 1.0f); }
+    /* tensor cores need a batch: sweep it, because a 1-token decode is not what HMMA is for and pretending
+     * otherwise is how "fp16 tensor cores are 8x" claims get made about GEMV. */
     __half *hA = (__half *) malloc((size_t) M * K * sizeof(__half));
     for (size_t i = 0; i < (size_t) M * K; ++i) hA[i] = __float2half(hW[i]);
-    __half *dA, *hBd;
+    __half *dA;
     CK(cudaMalloc(&dA, (size_t) M * K * sizeof(__half)));
-    CK(cudaMalloc(&hBd, (size_t) K * N * sizeof(__half)));
     CK(cudaMemcpy(dA, hA, (size_t) M * K * sizeof(__half), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(hBd, hB, (size_t) K * N * sizeof(__half), cudaMemcpyHostToDevice));
+    printf("  int8 DP4A (4 per lane)        : %.4f ms  %.1f GB/s  %.1f GFLOP/s   %.2fx\n",
+           best_i, macs * 1 / best_i / 1e6, 2 * macs / best_i / 1e9, best_a / best_i);
 
-    dim3 grid(N / 16, M / 16);
-    double best_tc = 1e9;
-    for (int r = 0; r < 20; ++r) {
-        CK(cudaEventRecord(e0));
-        gemm_tc_f16<<<grid, 32>>>(dA, hBd, dC, N);
-        CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
-        float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_tc) best_tc = ms;
+    printf("\nBATCHED GEMM %d x N x %d, wmma f16 in / f32 accumulate (tensor cores)\n", M, K);
+    const int batches[] = { 16, 64, 256 };
+    for (int bi = 0; bi < 3; ++bi) {
+        const int N = batches[bi];
+        __half *hB = (__half *) malloc((size_t) K * N * sizeof(__half));
+        for (size_t i = 0; i < (size_t) K * N; ++i) { s = s * 1664525u + 1013904223u; hB[i] = __float2half((float) (s >> 8) / (float) (1u << 24) - 1.0f); }
+        __half *hBd; float *dCb;
+        CK(cudaMalloc(&hBd, (size_t) K * N * sizeof(__half)));
+        CK(cudaMalloc(&dCb, (size_t) M * N * sizeof(float)));
+        CK(cudaMemcpy(hBd, hB, (size_t) K * N * sizeof(__half), cudaMemcpyHostToDevice));
+        dim3 grid(N / 16, M / 16);
+        double best_tc = 1e9;
+        for (int r = 0; r < 20; ++r) {
+            CK(cudaEventRecord(e0));
+            gemm_tc_f16<<<grid, 32>>>(dA, hBd, dCb, N);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_tc) best_tc = ms;
+        }
+        CK(cudaGetLastError());
+        const double bmacs = (double) M * K * N;
+        printf("  N=%4d : %8.4f ms  %7.2f TFLOP/s  %6.1f G weights/s\n",
+               N, best_tc, 2 * bmacs / best_tc / 1e9, bmacs / best_tc / 1e9);
+        free(hB); CK(cudaFree(hBd)); CK(cudaFree(dCb));
     }
-    const double bmacs = (double) M * K * N;
-    printf("\nBATCHED GEMM (prefill shape, %d x %d x %d = %.1f M MACs), tensor cores\n", M, N, K, bmacs / 1e6);
-    printf("  wmma f16 in, f32 accumulate   : %.4f ms  %.2f TFLOP/s\n", best_tc, 2 * bmacs / best_tc / 1e9);
 
     /* correctness: the f16 matvec must reproduce a CPU dot, or none of the timing above means anything */
     float *y32 = (float *) malloc(M * sizeof(float));

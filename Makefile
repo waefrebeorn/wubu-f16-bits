@@ -1,9 +1,12 @@
 CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra
 
-test: tests/f16_oracle tests/f16_wide
+test: tests/f16_oracle tests/f16_wide tests/f16_lanes tests/f16_lanes_bit tests/f16_quant_slots
 	./tests/f16_oracle --selftest
 	./tests/f16_wide
+	./tests/f16_lanes
+	./tests/f16_lanes_bit
+	./tests/f16_quant_slots
 
 tests/f16_oracle: tests/f16_oracle.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -o $@ tests/f16_oracle.c -lm
@@ -11,6 +14,20 @@ tests/f16_oracle: tests/f16_oracle.c src/wubu_f16_bits.h
 # The ladder above binary32: f64 and f128, plus the slot container mode.
 tests/f16_wide: tests/f16_wide.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -o $@ tests/f16_wide.c -lm
+
+# The lane path, built twice: with F16C (vcvtph2ps/vcvtps2ph) and forced onto the bit-exact fallback. Same source,
+# same assertions -- a fallback nobody compiles is a fallback nobody knows is broken.
+tests/f16_lanes: tests/f16_lanes.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -march=native -I src -o $@ tests/f16_lanes.c -lm
+
+tests/f16_lanes_bit: tests/f16_lanes.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -mno-f16c -msse4.2 -I src -o $@ tests/f16_lanes.c -lm
+
+# Every quant format the brain reads: block size reconstructed from ggml's struct fields, tiling into 16-cell
+# registers, slot expansion, and the fixed-scale range bound. A wrong block size shifts every following weight by
+# one cell and the model still emits plausible tokens, which is exactly why this is a gate.
+tests/f16_quant_slots: tests/f16_quant_slots.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -I src -o $@ tests/f16_quant_slots.c -lm
 
 # A gate that cannot fail is not a gate: each mutant must make the exhaustive test fail.
 # Mutant sources live under mut/ so that ../src/wubu_f16_bits.h resolves exactly as it does for the real test.
@@ -27,7 +44,14 @@ mutants: tests/f16_oracle
 	sed 's/if (rem > 0x1000u || (rem == 0x1000u \&\& (mm \& 1u))) {/if (rem >= 0x1000u) {/' tests/f16_oracle.c > mut/m3.c; \
 	$(CC) $(CFLAGS) -Imut -o mut/m3 mut/m3.c -lm; \
 	if ./mut/m3 --selftest >/dev/null; then echo "MUTANT SURVIVED: round-half-up"; exit 1; else echo "caught: round-half-up"; fi; \
-	echo "all three mutants caught"
+	sed 's/_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC/_MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC/' src/wubu_f16_bits.h > mut/lanes.h; \
+	sed 's|"wubu_f16_bits.h"|"lanes.h"|' tests/f16_lanes.c > mut/m4.c; \
+	$(CC) $(CFLAGS) -march=native -Imut -o mut/m4 mut/m4.c -lm; \
+	if ./mut/m4 >/dev/null; then echo "MUTANT SURVIVED: f16c rounding mode"; exit 1; else echo "caught: f16c rounding mode"; fi; \
+	sed 's/{ "IQ2_XXS",   16, 256,   66,/{ "IQ2_XXS",   16, 256,   64,/' tests/f16_quant_slots.c > mut/m5.c; \
+	$(CC) $(CFLAGS) -I src -o mut/m5 mut/m5.c -lm; \
+	if ./mut/m5 >/dev/null; then echo "MUTANT SURVIVED: quant block size"; exit 1; else echo "caught: quant block size"; fi; \
+	echo "all five mutants caught"
 
 demo: tests/f16_oracle
 	@./tests/f16_oracle --bits 3C00
@@ -44,7 +68,7 @@ tools/f16_bench: tools/f16_bench.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_bench.c
 
 clean:
-	rm -rf tests/f16_oracle tests/f16_wide mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
+	rm -rf tests/f16_oracle tests/f16_wide tests/f16_lanes tests/f16_lanes_bit tests/f16_quant_slots mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
 
 .PHONY: test mutants demo bench bench-f16c bench-lane clean
 

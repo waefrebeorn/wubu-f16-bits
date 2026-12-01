@@ -23,6 +23,7 @@
 #define WUBU_F16_BITS_H
 
 #include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 /* f16 bits -> f32 bits. Integer only. */
@@ -320,6 +321,80 @@ static inline uint64_t wubu_slot_get_u64_order(const uint16_t slot[4], int hi_wo
            ((uint64_t)slot[2] << 16) | (uint64_t)slot[3];
 }
 #endif /* __SIZEOF_INT128__ */
+
+/* ---------------------------------------------------------------------------------------------------------
+ * 7. Lane packing: the same 16-bit cell used as a vector lane
+ *
+ * A 256-bit register holds eight f32 or EIGHT f16 slots -- and sixteen f16 values if you count both halves of each
+ * 32-bit lane. That is the "register within a register" claim, and what it is worth depends on the unit:
+ *
+ *   GPU:  HFMA2 does two fp16 multiply-adds per lane per instruction. Measured 1.93x on the decode matvec
+ *         (1152 x 2304, RTX 5050) against the same arithmetic in f32. Packed lanes are real arithmetic.
+ *   CPU:  F16C converts, it does not compute. vcvtph2ps widens eight halves in one instruction and vcvtps2ph packs
+ *         eight floats; there is no packed fp16 add or multiply before AVX512-FP16, which this part lacks entirely.
+ *         So on x86 the slot is a BYTE-WIDTH trick: 1.01x while a tile sits in L3, 1.40-1.50x once the working set
+ *         is streamed from DRAM (measured, see README section 20).
+ *
+ * The two functions below are the CPU half of that, and they keep the contract this header already has: the
+ * bit-exact path is the reference, the F16C path must be indistinguishable from it. tests/f16_lanes.c proves that
+ * over all 65536 patterns in both directions and builds the same test twice, with and without F16C, so the
+ * fallback is exercised rather than assumed.
+ *
+ * If neither is fast enough, the honest summary from the measurements: widen in blocks of eight (never one value
+ * per call), and only expect the win when the weights are too big to cache.
+ * ------------------------------------------------------------------------------------------------------ */
+
+#if defined(__F16C__) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define WUBU_F16_HAVE_F16C 1
+#else
+#define WUBU_F16_HAVE_F16C 0
+#endif
+
+/* float -> 16-bit cell, the same rounding the whole header uses (nearest, ties to even) */
+static inline uint16_t wubu_f16_from_f32(float f)
+{
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof bits);
+    return wubu_f16_bits_from_f32(bits);
+}
+
+/* Widely available even where F16C is not: eight values at a time, vectorised by the compiler, which is what
+ * actually matters. out[i] = wubu_f16_to_f32(in[i]) for i in [0,8). */
+static inline void wubu_f16_widen8(const uint16_t in[8], float out[8])
+{
+#if WUBU_F16_HAVE_F16C
+    _mm256_storeu_ps(out, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (const void *) in)));
+#else
+    for (int i = 0; i < 8; ++i) out[i] = wubu_f16_to_f32(in[i]);
+#endif
+}
+
+/* out[i] = wubu_f16_from_f32(in[i]) for i in [0,8), identical on both paths. */
+static inline void wubu_f16_pack8(const float in[8], uint16_t out[8])
+{
+#if WUBU_F16_HAVE_F16C
+    _mm_storeu_si128((__m128i *) (void *) out,
+                     _mm256_cvtps_ph(_mm256_loadu_ps(in), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+#else
+    for (int i = 0; i < 8; ++i) out[i] = wubu_f16_from_f32(in[i]);
+#endif
+}
+
+/* Whole arrays, block of eight plus a scalar tail. These are the calls a loader or a dequantiser should make. */
+static inline void wubu_f16_widen_array(const uint16_t *in, float *out, size_t n)
+{
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) wubu_f16_widen8(in + i, out + i);
+    for (; i < n; ++i) out[i] = wubu_f16_to_f32(in[i]);
+}
+
+static inline void wubu_f16_pack_array(const float *in, uint16_t *out, size_t n)
+{
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) wubu_f16_pack8(in + i, out + i);
+    for (; i < n; ++i) out[i] = wubu_f16_from_f32(in[i]);
+}
 
 
 #endif /* WUBU_F16_BITS_H */

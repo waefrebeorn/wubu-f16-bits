@@ -18,6 +18,40 @@ GGUF.
 
 ---
 
+## 0. The measurements, up front
+
+Every number below came from a program in this repository, and each speed claim is paired with the check that could
+have made it false. Where a claim failed, the failure is kept.
+
+**CPU, f16 slots versus f32 weights** (i7-14650HX: AVX2 + F16C, no AVX-512, so no packed fp16 arithmetic):
+
+| working set | f32 | f16 slots + `vcvtph2ps` | ratio |
+|---|---|---|---|
+| 10.6 MB (L3-resident) | 17.5 G weights/s | 18.1 G weights/s | **1.01x** |
+| 37.7 MB (DRAM) | 6.70 | 9.40 | **1.40x** |
+| 151.0 MB (DRAM) | 5.85 | 8.63 | **1.47x** |
+
+**GPU, the plexing survey** (RTX 5050 Laptop, sm_120; same 1152 x 2304 decode matvec, best of 300, verified against a
+CPU dot at 2.88e-07):
+
+| packing | instruction | ms | vs f32 |
+|---|---|---|---|
+| f32, 1 value/lane | `FFMA` | 0.1235 | 1.00x |
+| f16, widened per element | `F2F` + `FFMA` | 0.1298 | **0.95x** |
+| f16, 2 values/lane | `HFMA2` | 0.0639 | **1.93x** |
+| int8, 4 values/lane | `DP4A` | 0.0375 | **3.29x** |
+| f16 tensor cores (N=256) | `HMMA` | — | 6.8 TFLOP/s |
+
+That is the honest answer to "which packing": on this part **int8 lanes beat f16 lanes**, 3.29x against 1.93x, because
+`DP4A` packs four values per lane *and* the weights are a quarter of f32's bytes. f16 remains the widest-supported
+format in existence, which is a portability argument, not a throughput one.
+
+**Correctness is separate and is proved, not spot-checked:** all 65536 f16 patterns in both directions, 8 million random
+f32 patterns through the pack path, all fourteen quant block formats the brain reads, and five mutants that must each
+make a gate fail.
+
+---
+
 ## 1. Why bother, when the CPU has an instruction?
 
 Modern x86 has `F16C`: `vcvtph2ps` converts eight halves to eight floats in one instruction, and
@@ -162,8 +196,8 @@ What this repository adds is engineering, not mathematics:
 2. **An exhaustive proof instead of examples.** All 65 536 patterns through the integer path *and* through an
    independent floating-point cross-check that exists only to police it; then all 65 536 through
    `encode(decode(x)) == x`. 131 072 assertions, no sampling.
-3. **Mutation testing of the gate itself.** Three mutants (exponent bias, subnormal offset, round-half-up) must
-   be caught. The first version of the test caught two and **missed ties-to-even**, because a round trip of
+3. **Mutation testing of the gate itself.** Five mutants (exponent bias, subnormal offset, round-half-up, the F16C
+   rounding mode, and a quant block size) must be caught. The first version of the gate caught two and The first version of the test caught two and **missed ties-to-even**, because a round trip of
    exact values never lands on a midpoint — a gate that looked exhaustive but never exercised the rule it was
    supposed to protect. Exhaustive coverage of a *domain* is not coverage of a *rule*.
 4. **The subnormal identity stated as an identity** — `113 - (10 - p) == 103 + p` — so the fast form can be
@@ -181,7 +215,7 @@ What this repository adds is engineering, not mathematics:
 
 ```
 $ make test        # 12 directed cases + 65536 exhaustive decode/widen/round-trip, 0 failed
-$ make mutants     # three mutants, each must FAIL the gate
+$ make mutants     # five mutants, each must FAIL a gate
 ```
 
 The exhaustive test checks, for every 16-bit pattern:
@@ -293,9 +327,9 @@ byte order round trip        : failures=0          (2 x 65536, sign-byte placeme
 word order round trip        : failures=0          (2 000 000 x 2 orders, plus equality with the plain packer)
 ```
 
-The oracle gate goes further and mutation-tests itself: three deliberately broken copies of the header
-(wrong exponent bias, wrong subnormal offset, round-half-up instead of ties-to-even) must each make the
-suite fail. A gate that cannot fail is not a gate.
+The oracle gate goes further and mutation-tests itself: five deliberately broken builds (wrong exponent bias, wrong
+subnormal offset, round-half-up instead of ties-to-even, zero-rounding F16C, and a wrong quant block size) must each
+make the suite fail. A gate that cannot fail is not a gate.
 
 ### Two real bugs the tests caught before anyone trusted the code
 
@@ -470,10 +504,12 @@ uint64_t  wubu_slot_get_u64_order(const uint16_t slot[4], int hi_word_first);
 ## 17. Reproduce
 
 ```sh
-make test          # both gates: 65536-pattern oracle + the wide ladder (about 90 s)
-make mutants       # three deliberately broken headers, each must fail the oracle
-make demo          # decode individual patterns with the rules printed
-make bench         # conversion throughput
+make test        # oracle + wide ladder + lanes (F16C and fallback) + quant slots
+make mutants     # five deliberately broken builds, each must fail a gate
+make demo        # decode individual patterns with the rules printed
+make bench       # conversion throughput: clz form vs loop form
+make bench-f16c  # CPU lane packing across the cache boundary (1152 and 16384 rows)
+make bench-lane  # GPU plexing: f32 / f16 widen / HFMA2 / DP4A / tensor cores
 ```
 
 Reproducing the model-scale validation needs a GGUF and the WuBu brain's reader:
@@ -492,70 +528,134 @@ cc -O2 -Iinclude tools/f16_fidelity.c <objects> -o f16_fidelity
 | `src/wubu_f16_bits.h` | the whole library: ladder, bytes, container mode. One owner, header-only |
 | `tests/f16_oracle.c` | exhaustive 65536-pattern proof of the f16 <-> f32 pair, with FP cross-check |
 | `tests/f16_wide.c` | the ladder above binary32: f64, f128, slots, byte and word order |
-| `mut/` | mutated copies used to prove the gate can fail |
+| `tests/f16_lanes.c` | lane packing vs the bit path, compiled twice (F16C and fallback) |
+| `tests/f16_quant_slots.c` | the fourteen quant block formats, validated into f16 slots |
+| `mut/` | mutated copies used to prove each gate can fail |
 | `tools/f16_bench.c` | throughput of the conversion itself (clz form vs loop form) |
 | `tools/f16_f16c_bench.c` | f16 slots on CPU: F16C widening across the cache boundary (`make bench-f16c`) |
-| `tools/f16_lane_bench.cu` | f16 packed lanes on GPU: HFMA2, tensor cores, and the PTX/JIT trap (`make bench-lane`) |
+| `tools/f16_lane_bench.cu` | GPU plexing: HFMA2, DP4A, tensor cores, and the PTX/JIT trap (`make bench-lane`) |
 
 ## 19. Licence
 
 WaefreBeorn Umbrella License v3.0 — see `LICENSE`. Not MIT. Prior art and provenance are in
 `THIRD_PARTY.md`; the section above on "is this new" is unchanged and still applies.
 
-## 20. Register within a register — what each target actually allows, measured
+## 20. Plexing: what each packing actually does per lane
 
-The claim: pack the values into f16 lanes and one register does more work. It is true, and it is true for two
-different reasons on two different units, with a hard limit between them that is worth stating exactly.
+Packing is a claim about *instructions*, so the unit of comparison is "how many multiply-adds does one instruction
+deliver, and how many bytes does it read to do it". On sm_120 (the part in this machine):
 
-### GPU: packed f16 lanes, 1.93x on the decode shape
+- `FFMA` — one f32 multiply-add per lane, one per cycle.
+- `HFMA2` — two f16 multiply-adds per lane. Documented on sm_120 with a 2-cycle issue interval, so it delivers two
+  MACs per cycle per lane, and reads half the bytes of f32 for the same weights.
+- `DP4A` — four int8 multiply-adds per lane, `IDP.4A` with a 2-cycle issue interval (0.50 ops/cycle) per the
+  instruction-level characterisation of sm_120. Same two-MAC-per-cycle arithmetic rate as `HFMA2`, but a quarter of
+  f32's bytes.
+- `HMMA` (tensor cores) — a separate datapath with a tile-shaped operand, not a wider lane.
 
-RTX 5050 Laptop (sm_120), CUDA 12.0 toolchain, PTX JIT'd by the driver. Same 1152 x 2304 down-expert matvec, same
-arithmetic, best of 300, timed with `cudaEvent` (`make bench-lane`):
+Measured on the decode matvec, 1152 x 2304, best of 300 with `cudaEvent`, one row verified against a CPU dot:
 
-| path | ms | GB/s | vs f32 |
-|---|---|---|---|
-| f32 weights, f32 FMA | 0.1235 | 86.0 | 1.00x |
-| f16 weights, widened per element | 0.1298 | 40.9 | **0.95x** |
-| **f16 weights, HFMA2 (packed lanes)** | **0.0639** | 83.1 | **1.93x** |
-| wmma f16 in, f32 accumulate (64 tokens) | 0.0580 | — | 5.86 TFLOP/s |
+| packing | instruction | ms | GB/s | vs f32 |
+|---|---|---|---|---|
+| f32, 1 value/lane | `FFMA` | 0.1235 | 86.0 | 1.00x |
+| f16, widened per element | `F2F` + `FFMA` | 0.1298 | 40.9 | **0.95x** |
+| f16, 2 values/lane | `HFMA2` | 0.0639 | 83.1 | **1.93x** |
+| int8, 4 values/lane | `DP4A` | 0.0375 | 70.8 | **3.29x** |
 
-`HFMA2` is the register-within-a-register: one instruction, two fp16 multiply-adds per lane, so the same register
-does twice the arithmetic at the same bytes. It is also the only one of the three that pays at every working-set size.
+`HFMA2` is the literal register-within-a-register: one instruction, two products per lane. It is *not* the fastest
+packing here. `DP4A` wins because both effects compound — twice the MACs per instruction *and* four times fewer bytes —
+and that is the finding that matters for a 2-bit-quantised model: the weights already live near 2 bits, so widening them
+to f16 spends bytes to buy arithmetic the model does not need.
 
-Two things it is easy to get wrong, both caught here by measurement:
+Tensor cores are not a bigger version of the same thing. They are tile-shaped and need a batch to fill the tile (a
+single-token decode cannot):
 
-- **Widening per element is not packing.** The 0.95x row is the same f16 data converted one value at a time: it
-  halves the bytes read and gives nothing back, because the conversion cost equals the bandwidth saved.
-- **A launch that fails still synchronises "successfully".** With `-code=sm_80` (SASS for an architecture this GPU
-  does not have) every launch fails, `cudaDeviceSynchronize()` returns `cudaSuccess`, and the kernel writes nothing.
-  The first version of this bench therefore reported 50 TB/s and 1580 TFLOP/s — physically impossible on a 224 GB/s
-  part. It is caught by one row: `GPU 573.187073 vs CPU 573.186908 (relative 2.88e-07)`. Check `cudaGetLastError`
-  after every launch, carry PTX (`-code=compute_80`) so the driver can JIT, and verify a row against a CPU dot
-  before believing any timing.
+| batch N | ms | TFLOP/s |
+|---|---|---|
+| 16 | 0.0192 | 4.4 |
+| 64 | 0.0580 | 5.9 |
+| 256 | 0.2241 | 6.8 |
+
+That kernel is deliberately simple — one warp per 16x16 output tile, `wmma` straight from global memory, no
+shared-memory staging, so A is re-read for every N tile. Treat 6.8 TFLOP/s as a floor and a shape, not the part's
+ceiling.
+
+### Published context that contradicts the marketing, kept because it is the useful half
+
+NVIDIA's RTX Blackwell architecture brief advertises 5th-generation tensor cores with FP4 at **double** FP8 throughput.
+A consumer measurement of that headline on an RTX 5090 (sm_120a, Qwen3-14B, vLLM) found native NVFP4 at **0.66x** the
+AWQ-int4 rate at batch 1 and 0.84x at batch 32, once the FP4 kernels were genuinely running and not a Marlin fallback.
+The narrow-integer path won on the consumer part. On this machine the FP4 path is not even reachable: the toolchain is
+CUDA 12.0, which predates sm_120, and everything runs as PTX JIT'd from compute_80.
 
 ### CPU: F16C converts, it does not compute
 
-`F16C` gives `vcvtph2ps` (eight halves to eight floats, one instruction) and `vcvtps2ph` (the pack direction). There
-is **no packed fp16 add or multiply** on x86 before AVX512-FP16, and this CPU reports no AVX-512 at all. So on the
-CPU the claim narrows to: f16 slots halve the bytes, if the loop is vectorised so widening is one instruction per
-eight weights.
+`F16C` gives `vcvtph2ps` (eight halves to eight floats) and `vcvtps2ph` (the pack direction). There is **no packed fp16
+add or multiply** on x86 before AVX512-FP16, and this CPU reports no AVX-512 at all. So on the CPU the claim narrows to
+"f16 slots halve the bytes, provided the loop vectorises so widening is one instruction per eight weights":
 
-| working set | f32 | f16 slots | ratio |
+| working set | f32 weights | f16 slots | ratio |
 |---|---|---|---|
-| 10.6 MB (L3-resident) | 17.46 G weights/s (69.9 GB/s) | 17.72 (35.4 GB/s) | **1.01x** |
-| 37.7 MB (DRAM) | 6.70 (26.8 GB/s) | 9.40 (18.8 GB/s) | **1.40x** |
-| 151.0 MB (DRAM) | 5.85 (23.4 GB/s) | 8.61 (17.2 GB/s) | **1.47x** |
+| 10.6 MB (L3-resident, 1152 rows) | 17.5 G weights/s (70 GB/s) | 18.1 (36 GB/s) | **1.01x** |
+| 37.7 MB (DRAM, 4096 rows) | 6.70 (26.8 GB/s) | 9.40 (18.8 GB/s) | **1.40x** |
+| 151.0 MB (DRAM, 16384 rows) | 5.85 (23.4 GB/s) | 8.63 (17.2 GB/s) | **1.47x** |
 
-The cache boundary is the whole story, and it explains the 1.30x in section 14 as the same effect measured on a
-larger tensor: **inside L3 the bytes are not the constraint, so halving them buys nothing and the extra convert
-costs what it saves; past L3 the ratio climbs to 1.4-1.5x.** Decode streams a 7.9 GiB model per token, so the
-DRAM row is the one that describes inference. Packing costs 1.2-1.7 G elements/s at load time (`vcvtps2ph`), so a
-full re-encode is minutes on one core — a one-off, not a runtime cost.
+Inside L3 the bytes are not the constraint, so halving them buys nothing and the extra convert costs what it saves.
+Past L3 the ratio climbs to 1.4-1.6x, and the library's own `wubu_f16_widen8` matches the hand-written loop (1.62x at
+151 MB), so the public API is not a regression. Decode streams a 7.9 GiB model per token, so the DRAM row is the one
+that describes inference.
 
-### The honest summary of "everything goes in the fast f16 tensor hole"
+### Two traps that produced false numbers here
 
-- **GPU**: yes, literally. Packed lanes are 1.93x, and the tensor-core path is a separate, larger multiplier.
-- **CPU**: f16 is a byte-width trick, worth 1.4-1.5x while the model is streamed from DRAM, and worth nothing once
-  a tile is in cache. There is no register-within-a-register on this silicon; that needs AVX512-FP16 or a GPU.
-- **Fidelity**: the f16 slot path agrees with the f32 path to 4.26e-07 on a full dot (weights and activations
-  rounded), inside the half-ulp ceiling of 4.88e-04 that section 14 already proves over every pattern.
+- **A failed launch still synchronises "successfully".** With `-code=sm_80` (SASS for an architecture this GPU does not
+  have) every launch fails with `no kernel image is available for execution on the device`, `cudaDeviceSynchronize()`
+  returns `cudaSuccess`, and the kernels write nothing. The first version of this bench reported **50 TB/s and 1580
+  TFLOP/s** — physically impossible on a 224 GB/s part. Emitting PTX (`-code=compute_80`) for the driver to JIT fixed
+  it, and the row check (`GPU 573.187073 vs CPU 573.186908`) is what would catch it again.
+- **Widening per element is not packing.** The 0.95x row converts one value at a time: it halves the bytes read and
+  hands the saving straight back in conversion instructions.
+
+## 21. The quant formats, validated into f16 slots
+
+A 16-bit cell holds one value; a 256-bit register holds sixteen. Whether a block lands in whole registers, and whether
+a decoded value fits a cell at all, is arithmetic — so it is asserted, not assumed
+(`tests/f16_quant_slots.c`):
+
+| format | ggml | elems/blk | bytes/blk | bits/w | f16 slot cost | regs/blk |
+|---|---|---|---|---|---|---|
+| Q8_0 | 8 | 32 | 34 | 8.5000 | 1.88x | 2 |
+| Q2_0 | 42 | 64 | 18 | 2.2500 | 7.11x | 4 |
+| NVFP4 | 40 | 64 | 36 | 4.5000 | 3.56x | 4 |
+| IQ1_S | 19 | 256 | 50 | 1.5625 | 10.24x | 16 |
+| IQ2_XXS | 16 | 256 | 66 | 2.0625 | 7.76x | 16 |
+| IQ2_XS | 17 | 256 | 74 | 2.3125 | 6.92x | 16 |
+| IQ2_S | 22 | 256 | 82 | 2.5625 | 6.24x | 16 |
+| IQ3_XXS | 18 | 256 | 98 | 3.0625 | 5.22x | 16 |
+| IQ4_XS | 23 | 256 | 136 | 4.2500 | 3.76x | 16 |
+| Q4_K | 12 | 256 | 144 | 4.5000 | 3.56x | 16 |
+| Q5_K | 13 | 256 | 176 | 5.5000 | 2.91x | 16 |
+| Q6_K | 14 | 256 | 210 | 6.5625 | 2.44x | 16 |
+| Q8_K | 15 | 256 | 292 | 9.1250 | 1.75x | 16 |
+| Q4_0 | 2 | 32 | 18 | 4.5000 | 3.56x | 2 |
+
+Each block size is reconstructed from ggml's own struct fields (`ggml-common.h`) and compared with the table, so a
+layout drift breaks the gate. The block must tile into whole 16-cell registers; none of the fourteen has a partial
+register, which is why "one super-block = sixteen f16 registers" is safe as a load-time invariant. Only a format with a
+*fixed* scale has a range bound worth computing (NVFP4: 6 x 448 = 2688, inside 65504); for every data-derived scale
+(`d = amax/max_q`) the decoded maximum equals the block's own amax by construction, so `max_q * max_scale` is unreachable
+arithmetic, not a hazard — printing it as one made twelve healthy formats look broken.
+
+**The direction, again:** f16 slots are 1.75x-10.24x *larger* than the quantised source. f16 is not a compression of
+IQ2_XXS; it is a simplification of the runtime, and it is paid for in bytes.
+
+## 22. Verdict
+
+- **CPU**: f16 slots are worth 1.4-1.6x while the model is streamed from DRAM, and nothing once a tile is in cache.
+  There is no register-within-a-register on this silicon; that needs AVX512-FP16 or a GPU.
+- **GPU**: packed lanes are real — 1.93x for f16, **3.29x for int8** — and the tensor-core path is a separate, larger
+  multiplier that needs a batch to exist.
+- **Fidelity**: the f16 slot path agrees with f32 to 4.26e-07 on a full dot (weights and activations rounded), inside
+  the half-ulp ceiling of 4.883e-04 that section 12 proves over every pattern.
+- **The honest framing of "everything goes in the f16 hole"**: as a *portability* move it is strong — every accelerator
+  since 2012 has the instruction, and the bespoke decode kernels disappear. As a *speed* claim it is not the best
+  available on this hardware, and the measurements say so.
