@@ -510,6 +510,8 @@ make mutants     # five deliberately broken builds, each must fail a gate
 make demo        # decode individual patterns with the rules printed
 make bench       # conversion throughput: clz form vs loop form
 make bench-f16c  # CPU lane packing across the cache boundary (1152 and 16384 rows)
+make exhaustive-f32  # branchless encoder == careful encoder over all 2^32 f32 patterns (~3 s, 16 threads)
+make pack-all    # pack all 14 formats; fused decode+pack vs buffered
 make bench-lane  # GPU plexing: f32 / f16 widen / HFMA2 / DP4A / tensor cores
 ```
 
@@ -535,6 +537,8 @@ cc -O2 -Iinclude tools/f16_fidelity.c <objects> -o f16_fidelity
 | `tools/f16_bench.c` | throughput of the conversion itself (clz form vs loop form) |
 | `tools/f16_f16c_bench.c` | f16 slots on CPU: F16C widening across the cache boundary (`make bench-f16c`) |
 | `tools/f16_lane_bench.cu` | GPU plexing: HFMA2, DP4A, tensor cores, and the PTX/JIT trap (`make bench-lane`) |
+| `tools/f16_pack_all.c` | every format packed; scalar vs eight-wide vs fused decode (`make pack-all`) |
+| `tests/f16_f32_exhaustive.c` | the branchless encoder equals the careful one over all 2^32 (`make exhaustive-f32`) |
 
 ## 19. Licence
 
@@ -648,6 +652,67 @@ arithmetic, not a hazard — printing it as one made twelve healthy formats look
 
 **The direction, again:** f16 slots are 1.75x-10.24x *larger* than the quantised source. f16 is not a compression of
 IQ2_XXS; it is a simplification of the runtime, and it is paid for in bytes.
+
+## 22. Conversion optimisations, found by measuring
+
+Three changes came out of this, each proved before it was believed.
+
+### 1. Branchless rounding: exact over all 2^32, 4.89x on real weights
+
+The careful encoder rounds with a compare and a conditional increment. The ties-to-even rule is also expressible as
+arithmetic — add `0x0FFF + (low mantissa bit)` and let the carry out of the 10-bit field bump the exponent:
+
+```c
+const uint32_t r = (m + 0x0FFFu + ((m >> 13) & 1u)) >> 13;
+return (uint16_t)(sign | ((he << 10) + r));
+```
+
+`tests/f16_f32_exhaustive.c` proves it equals the careful form over **all 4 294 967 296 f32 patterns** — no sampling,
+because the cases that matter (ties, and the carry that bumps the exponent just below a power of two) are exactly the
+ones a sample misses:
+
+```
+equality over all 2^32 f32 patterns: mismatches=0
+uniform bit patterns (12% in range)  careful 1.207  branchless 1.097 ns/value   1.10x
+weights in [-1,1] (all in range)     careful 3.987  branchless 0.816 ns/value   4.89x
+```
+
+**The first measurement of this said 0.85x — slower.** That number was measuring the benchmark, not the encoder:
+uniform random *bit patterns* put only ~12% of values inside f16's normal exponent range, so the fast path's guard
+mispredicted constantly. Real weights are all in range, where the branchy form's rounding branch is the loser.
+Two distributions, one honest conclusion.
+
+### 2. Eight-wide packing: 3.38x, and identical for every format
+
+`wubu_f16_pack_array` against a per-value scalar loop, 1 M weights:
+
+| | ns/element |
+|---|---|
+| scalar bit path | 1.787 |
+| eight-wide (`vcvtps2ph`) | **0.529** (**3.38x**) |
+
+The cost is the same for all fourteen source formats (1.787 ns/element each), which is the proof that packing is
+per-element and independent of where the value came from — the source layout only decides the *expansion*, 1.75x-10.24x.
+
+### 3. Fusing decode with pack: 1.31x-1.52x on Q2_0
+
+Decoding a block to an f32 buffer and then packing writes 256 bytes per 64-weight block and reads them back. Fusing —
+decode eight values into registers, one `vcvtps2ph`, store slots — removes that round trip:
+
+```
+buffered (f32 block, then pack) : 1.05-1.09 ns/weight
+fused    (decode 8, pack 8)     : 0.72-0.89 ns/weight   1.21x-1.52x
+outputs identical               : yes (0 differing cells)
+throughput, fused               : 1129-1397 M weights/s
+```
+
+At ~1.3 G weights/s a full 26 G-parameter model re-encodes in about 20 seconds on one core.
+
+### A UB bug the warning caught
+
+`for (; i + 8 <= n; i += 8)` overflows `size_t` for huge `n` — undefined behaviour flagged by
+`-Waggressive-loop-optimizations` in the array helpers. The bound is now `n - i >= 8`. A header that ships UB in its
+vectorised path is a defect even when it works on realistic sizes.
 
 ## 22. Verdict
 

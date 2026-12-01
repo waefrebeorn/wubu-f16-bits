@@ -68,9 +68,10 @@ tools/f16_bench: tools/f16_bench.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_bench.c
 
 clean:
-	rm -rf tests/f16_oracle tests/f16_wide tests/f16_lanes tests/f16_lanes_bit tests/f16_quant_slots mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
+	rm -rf tests/f16_oracle tests/f16_wide tests/f16_lanes tests/f16_lanes_bit tests/f16_quant_slots \
+	       tests/f16_f32_exhaustive tools/f16_pack_all mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
 
-.PHONY: test mutants demo bench bench-f16c bench-lane clean
+.PHONY: test mutants demo bench bench-f16c bench-lane exhaustive-f32 pack-all clean
 
 # "f16 as a register within a register", measured per target. Two separate claims:
 #   CPU: f16 SLOTS + vcvtph2ps -- pays only when the working set leaves cache (0.99x in L3, 1.40-1.50x in DRAM).
@@ -84,6 +85,21 @@ tools/f16_f16c_bench: tools/f16_f16c_bench.c src/wubu_f16_bits.h
 
 # Needs nvcc; -code=compute_80 emits PTX for the driver to JIT, because CUDA 12.0 predates sm_120 and a SASS-only
 # binary fails with "no kernel image is available" while cudaDeviceSynchronize still reports success.
+# The branchless encoder must equal the careful one over EVERY f32 pattern. 2^32 takes about 3 s on 16 threads, which
+# is too slow for every `make test` run and trivial for a gate that runs on purpose.
+exhaustive-f32: tests/f16_f32_exhaustive
+	@./tests/f16_f32_exhaustive
+
+tests/f16_f32_exhaustive: tests/f16_f32_exhaustive.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -O3 -march=native -fopenmp -I src -o $@ tests/f16_f32_exhaustive.c -lm
+
+# Pack every format, and compare packed throughput against fused decode+pack.
+pack-all: tools/f16_pack_all
+	@./tools/f16_pack_all
+
+tools/f16_pack_all: tools/f16_pack_all.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -O3 -march=native -I src -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_pack_all.c -lm
+
 bench-lane:
 	@command -v nvcc >/dev/null || { echo "nvcc not installed: GPU lane bench skipped"; exit 0; }
 	nvcc -O3 -arch=compute_80 -code=compute_80 -o tools/f16_lane_bench tools/f16_lane_bench.cu
