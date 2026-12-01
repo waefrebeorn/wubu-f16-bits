@@ -69,9 +69,9 @@ tools/f16_bench: tools/f16_bench.c src/wubu_f16_bits.h
 
 clean:
 	rm -rf tests/f16_oracle tests/f16_wide tests/f16_lanes tests/f16_lanes_bit tests/f16_quant_slots \
-	       tests/f16_f32_exhaustive tools/f16_pack_all tools/f16_regpack_bench mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
+	       tests/f16_f32_exhaustive tests/f16_f16c_exhaustive tools/f16_pack_all tools/f16_regpack_bench mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
 
-.PHONY: test mutants demo bench bench-f16c bench-lane bench-regpack exhaustive-f32 pack-all clean
+.PHONY: test mutants demo bench bench-f16c bench-lane bench-regpack exhaustive-f32 exhaustive-f16c pack-all clean
 
 # "f16 as a register within a register", measured per target. Two separate claims:
 #   CPU: f16 SLOTS + vcvtph2ps -- pays only when the working set leaves cache (0.99x in L3, 1.40-1.50x in DRAM).
@@ -87,6 +87,13 @@ tools/f16_f16c_bench: tools/f16_f16c_bench.c src/wubu_f16_bits.h
 # binary fails with "no kernel image is available" while cudaDeviceSynchronize still reports success.
 # The branchless encoder must equal the careful one over EVERY f32 pattern. 2^32 takes about 3 s on 16 threads, which
 # is too slow for every `make test` run and trivial for a gate that runs on purpose.
+# The CPU packing path, proved over the whole f32 domain: vcvtps2ph vs the integer encoder, all 2^32 patterns.
+exhaustive-f16c: tests/f16_f16c_exhaustive
+	@./tests/f16_f16c_exhaustive
+
+tests/f16_f16c_exhaustive: tests/f16_f16c_exhaustive.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -O3 -march=native -fopenmp -I src -D_POSIX_C_SOURCE=200809L -o $@ tests/f16_f16c_exhaustive.c -lm
+
 exhaustive-f32: tests/f16_f32_exhaustive
 	@./tests/f16_f32_exhaustive
 
@@ -103,8 +110,10 @@ tools/f16_pack_all: tools/f16_pack_all.c src/wubu_f16_bits.h
 # Register packing: values per register, cycles per value, and the precision contract, in one table.
 bench-regpack:
 	@command -v nvcc >/dev/null || { echo "nvcc not installed: skipped"; exit 0; }
-	nvcc -O3 -arch=compute_80 -code=compute_80 -o tools/f16_regpack_bench tools/f16_regpack_bench.cu
+	nvcc -O3 -arch=compute_80 -code=compute_80 -DENABLE_BF16 -o tools/f16_regpack_bench tools/f16_regpack_bench.cu
 	@./tools/f16_regpack_bench
+# For a Turing target drop -DENABLE_BF16 and use -arch=compute_75 -code=compute_75: the bf16 row disappears rather
+# than reporting a number the part cannot produce.
 
 bench-lane:
 	@command -v nvcc >/dev/null || { echo "nvcc not installed: GPU lane bench skipped"; exit 0; }

@@ -59,6 +59,7 @@ __global__ void k_f16(const __half2 *__restrict__ ops, __half *out)
     ((__half2 *) out)[threadIdx.x] = __hadd2(__hadd2(__hadd2(a0, a1), __hadd2(a2, a3)), __hadd2(__hadd2(a4, a5), __hadd2(a6, a7)));
 }
 
+#ifdef ENABLE_BF16
 __global__ void k_bf16(const __nv_bfloat162 *__restrict__ ops, __nv_bfloat16 *out)
 {
     const __nv_bfloat162 c = ops[8];
@@ -70,6 +71,7 @@ __global__ void k_bf16(const __nv_bfloat162 *__restrict__ ops, __nv_bfloat16 *ou
     }
     ((__nv_bfloat162 *) out)[threadIdx.x] = __hadd2(__hadd2(__hadd2(a0, a1), __hadd2(a2, a3)), __hadd2(__hadd2(a4, a5), __hadd2(a6, a7)));
 }
+#endif  /* bf16 arithmetic needs sm_80+; on Turing the row is absent rather than faked */
 
 __global__ void k_dp4a(const int *__restrict__ ops, int *out)
 {
@@ -161,7 +163,11 @@ int main(void)
     Row rows[5] = {
         { "f32",   "FFMA",  "1/8/23   half-ulp 5.96e-08",  1, run_ms(k_f32,  df, outf, blocks, threads) },
         { "f16",   "HFMA2", "1/5/10   half-ulp 4.88e-04",  2, run_ms(k_f16,  dh, outh, blocks, threads) },
+#ifdef ENABLE_BF16
         { "bf16",  "HFMA2", "1/8/7    half-ulp 3.91e-03",  2, run_ms(k_bf16, db, outb, blocks, threads) },
+#else
+        { "bf16",  "n/a",   "1/8/7    half-ulp 3.91e-03",  2, -1.0 },   /* sm < 80: no bf16 arithmetic to measure */
+#endif
         { "int8",  "DP4A",  "8-bit fixed, error set by scale", 4, run_ms(k_dp4a, di, outi, blocks, threads) },
         { "int32", "SHF",   "exact integer",               1, run_ms(k_i32,  di, outi, blocks, threads) },
     };
@@ -173,6 +179,8 @@ int main(void)
     printf("%-6s %-6s %7s %8s %11s %11s %9s %8s  %s\n",
            "dtype", "instr", "val/reg", "ms", "cyc/instr", "cyc/value", "G val/s", "vs f32", "precision contract");
     for (int i = 0; i < 5; ++i) {
+        if (rows[i].ms < 0) { printf("%-6s %-6s %7d %8s %11s %11s %9s %8s  %s\n", rows[i].name, rows[i].instr,
+                                      rows[i].vpr, "-", "-", "-", "-", "n/a", rows[i].prec); continue; }
         const double isec = instr / (rows[i].ms * 1e-3);           /* instructions per second */
         const double vsec = isec * rows[i].vpr;
         /* cycles per instruction, per SM: total issue slots available = SMs x lanes x clock */

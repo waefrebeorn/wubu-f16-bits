@@ -683,7 +683,7 @@ Three things fall out of reading the table as two axes rather than one:
 2. **int8 packs 4 per register and is genuinely 2.26x the f32 rate**, so when a workload's precision budget allows
    8-bit fixed point, packing decides and the answer is not f16.
 3. **f16 lanes are only 1.13x f32 lanes on this part**, because `HFMA2` issues at half the rate of `FFMA` (1.48 vs
-   0.84 cycles). The 2x numbers people quote for fp16 are *tensor cores*, a different datapath — see section 24, where
+   0.84 cycles). The 2x numbers people quote for fp16 are *tensor cores*, a different datapath — see section 25, where
    f16 MMA measured 6.07 TFLOP/s and int8 MMA 11.93.
 
 **And the register table and the memory-bound table measure different things, which is why both are here.** In the
@@ -704,7 +704,56 @@ The ladder is arch-specific, and that is the point of measuring rather than assu
 `make bench-regpack` builds and runs the same table on whichever part you point it at; the numbers differ, the
 method does not.
 
-## 23. Conversion optimisations, found by measuring
+## 23. Packing the CPU too: the F16C path, proved over the whole domain
+
+The reason this library exists in this shape is that the same 16-bit cell is the one thing every accelerator can carry:
+a GPU packs two of them per register (`HFMA2`), a CPU packs them eight at a time into a YMM and widens them with
+`vcvtph2ps`, and a quantised weight can be projected into that cell once at load time. **A model packed to f16 slots is
+portable across all of them** — that is the "pack CPUs too" claim, and it only holds if the CPU's packing is exact.
+
+So it is proved exact: `make exhaustive-f16c` compares `vcvtps2ph` packing against the integer encoder over **every
+one of the 2^32 f32 patterns**, eight lanes at a time (22.4 M windows, so each domain position is visited eight times
+in different lane slots):
+
+```
+F16C pack8 vs integer encoder, all 2^32 patterns : mismatches=0 (in 22369621 windows of 8)
+```
+
+NaN payloads are compared by class, because `vcvtps2ph` quiets NaNs and the integer path preserves the top mantissa
+bits; both are NaN and neither promises a payload.
+
+### The CPU ladder, in cycles
+
+Same 2304-wide dot, 1024 rows (9.4 MB, L3-resident), AVX2, `__rdtsc` cycles:
+
+| path | instructions per 8 values | cycles/value (two runs) | bytes read | GB/s |
+|---|---|---|---|---|
+| f32 weights, `FFMA` | 1 | 0.164-0.187 | 94 MB | 52-59 |
+| f16 slots, `vcvtph2ps` + `FFMA` | 2 | **0.128-0.169** | 47 MB | 29-38 |
+
+**On the CPU, packing does not divide cycles per value, because there is no packed fp16 arithmetic** — every f16 value
+costs an extra convert instruction, and the arithmetic stays 8-wide f32. What packing divides is *bytes*, and the
+payoff therefore depends entirely on where the data lives:
+
+| working set | ratio vs f32 |
+|---|---|
+| 9.4 MB (L3-resident) | 1.11x-1.28x (two runs) |
+| 10.6 MB (L3) | 1.01x |
+| 37.7 MB (DRAM) | 1.40x |
+| 151.0 MB (DRAM) | 1.47x |
+
+This is the honest asymmetry between the two units, and it is why the same format serves both:
+
+- **GPU**: `HFMA2` divides cycles/value (measured 1.13x over `FFMA` on sm_120 lanes, because it issues at half rate),
+  and tensor cores divide it much further (2x more for int8 MMA than f16 MMA).
+- **CPU**: `F16C` divides bytes only (1.0x in cache, 1.4-1.6x in DRAM, never more), because the arithmetic stays f32.
+- **Both**: the *format* is identical, so one packed model runs everywhere and the per-unit profile decides which
+  instruction it lands on.
+
+That last point is the whole design: precision is carried by the format (and proved), the cycle cost is carried by the
+instruction (and measured), and the packing is what lets the same bytes reach either one.
+
+## 24. Conversion optimisations, found by measuring
 
 Three changes came out of this, each proved before it was believed.
 
@@ -765,7 +814,7 @@ At ~1.3 G weights/s a full 26 G-parameter model re-encodes in about 20 seconds o
 `-Waggressive-loop-optimizations` in the array helpers. The bound is now `n - i >= 8`. A header that ships UB in its
 vectorised path is a defect even when it works on realistic sizes.
 
-## 24. The same question as GPU GEMMs
+## 25. The same question as GPU GEMMs
 
 Batched, the packing question changes character: a decode matvec has no reuse, so bytes dominate, but a GEMM tiles the
 weights across the batch and the arithmetic datapath becomes the limit. Measured on the same 1152 x 2304 weights
@@ -802,7 +851,7 @@ So the split is not a compromise, it is what the numbers say: **decode belongs w
 RAM, streamed at 87% of its roofline), and **batched work belongs on the tensor cores**, where int8 plexing is worth
 2x f16 and the weights are read once and reused across the batch.
 
-## 25. Verdict
+## 26. Verdict
 
 - **CPU**: f16 slots are worth 1.4-1.6x while the model is streamed from DRAM, and nothing once a tile is in cache.
   There is no register-within-a-register on this silicon; that needs AVX512-FP16 or a GPU.
