@@ -714,6 +714,43 @@ At ~1.3 G weights/s a full 26 G-parameter model re-encodes in about 20 seconds o
 `-Waggressive-loop-optimizations` in the array helpers. The bound is now `n - i >= 8`. A header that ships UB in its
 vectorised path is a defect even when it works on realistic sizes.
 
+## 23. The same question as GPU GEMMs
+
+Batched, the packing question changes character: a decode matvec has no reuse, so bytes dominate, but a GEMM tiles the
+weights across the batch and the arithmetic datapath becomes the limit. Measured on the same 1152 x 2304 weights
+(`make bench-lane`):
+
+| path | N=16 | N=64 | N=256 |
+|---|---|---|---|
+| f16 tensor cores (`wmma` f16, f32 acc) | 4.44 TFLOP/s | 5.84 | 6.07 |
+| **int8 tensor cores (`wmma` s8, s32 acc)** | — | **10.72** | **11.93** |
+| int8 DP4A lanes, naive GEMM | — | 0.67 | 0.70 |
+
+Two conclusions, and the second is the one that is easy to get wrong:
+
+- **int8 tensor cores are exactly 2x the f16 tensor path**, which is what the hardware promises (int8 MMA accumulate
+  int32 at twice the fp16 rate). As a *GEMM*, int8 is the best packing available on this part — fp8/FP4 would be
+  faster still on paper, but the CUDA 12.0 toolchain here cannot emit sm_120 FP4 kernels, and a consumer measurement
+  of native NVFP4 (0.66x of an int4 Marlin kernel) says the paper number does not survive contact anyway.
+- **DP4A is a GEMV instruction, not a GEMM one.** The same packing that wins the single-token decode by 3.30x scores
+  0.70 TFLOP/s as a naive batched GEMM — 17x below IMMA — because one thread per output element re-reads B with no
+  reuse. Packing does not transfer between regimes; the loop structure has to be rebuilt for each.
+
+Device bandwidth on this part measures **156 GB/s per direction** (312 GB/s total), against **29.1 GB/s** for the CPU
+at 8 threads.
+
+### What that means for where each half runs
+
+| regime | limiting resource | best packing | measured |
+|---|---|---|---|
+| decode, 1 token | bytes (no reuse) | native quantised weights, DP4A/HFMA2 lanes if widened | 3.30x / 1.94x over f32 |
+| prefill, batched | arithmetic | int8 tensor cores | 11.93 TFLOP/s |
+| model resident on GPU | VRAM: 8 GB card, 7.9 GiB model | does not fit with KV and activations | streaming over PCIe would be ~1 tok/s |
+
+So the split is not a compromise, it is what the numbers say: **decode belongs where the weights already are** (CPU
+RAM, streamed at 87% of its roofline), and **batched work belongs on the tensor cores**, where int8 plexing is worth
+2x f16 and the weights are read once and reused across the batch.
+
 ## 22. Verdict
 
 - **CPU**: f16 slots are worth 1.4-1.6x while the model is streamed from DRAM, and nothing once a tile is in cache.

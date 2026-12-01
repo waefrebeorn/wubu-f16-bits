@@ -103,6 +103,44 @@ __global__ void gemm_tc_f16(const __half *__restrict__ A, const __half *__restri
     wmma::store_matrix_sync(C + (size_t) (blockIdx.y * 16) * N + blockIdx.x * 16, c, N, wmma::mem_row_major);
 }
 
+/* ---- int8 tensor cores (IMMA): 4 int8 per lane through the same MMA datapath f16 uses, int32 accumulate.
+ * This is the "as a GPU GEMM" form of the DP4A packing. ---- */
+__global__ void gemm_tc_i8(const signed char *__restrict__ A, const signed char *__restrict__ B,
+                           int *__restrict__ C, int N)
+{
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, signed char, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, signed char, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, int> c;
+    wmma::fill_fragment(c, 0);
+    for (int k = 0; k < K; k += 16) {
+        wmma::load_matrix_sync(a, A + (size_t) (blockIdx.y * 16) * K + k, K);
+        wmma::load_matrix_sync(b, B + (size_t) k + (size_t) (blockIdx.x * 16) * K, K);
+        wmma::mma_sync(c, a, b, c);
+    }
+    wmma::store_matrix_sync(C + (size_t) (blockIdx.y * 16) * N + blockIdx.x * 16, c, N, wmma::mem_row_major);
+}
+
+/* ---- batched int8 GEMM through DP4A only (no tensor cores): one thread per output element ---- */
+__global__ void gemm_i8_dp4a(const signed char *__restrict__ A, const signed char *__restrict__ B,
+                             float *__restrict__ C, int N)
+{
+    const int m = blockIdx.y * blockDim.y + threadIdx.y;
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M || n >= N) return;
+    const char4 *a = (const char4 *) (A + (size_t) m * K);
+    const char4 *b = (const char4 *) (B + (size_t) n * K);
+    int acc = 0;
+    for (int k = 0; k < K / 4; ++k) acc = __dp4a(a[k], b[k], acc);
+    C[(size_t) m * N + n] = (float) acc;
+}
+
+/* ---- device bandwidth: the ceiling any GEMM here has to live under ---- */
+__global__ void bw_copy(const float4 *__restrict__ in, float4 *__restrict__ out, size_t n4)
+{
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) out[i] = in[i];
+}
+
 static double now_ms(void)
 {
     struct timespec t;
@@ -226,6 +264,73 @@ int main(void)
         printf("  N=%4d : %8.4f ms  %7.2f TFLOP/s  %6.1f G weights/s\n",
                N, best_tc, 2 * bmacs / best_tc / 1e9, bmacs / best_tc / 1e9);
         free(hB); CK(cudaFree(hBd)); CK(cudaFree(dCb));
+    }
+
+    /* ---- int8 GEMMs, batched, both plexings ---- */
+    printf("\nBATCHED int8 GEMM %d x N x %d, two plexings\n", M, K);
+    const int i8batches[] = { 64, 256 };
+    for (int bi = 0; bi < 2; ++bi) {
+        const int N = i8batches[bi];
+        signed char *hBi = (signed char *) malloc((size_t) K * N);
+        for (size_t i = 0; i < (size_t) K * N; ++i) { s = s * 1664525u + 1013904223u; hBi[i] = (signed char) ((int) (s >> 24) - 128); }
+        signed char *dBi, *dAi;
+        int *dCi; float *dCf;
+        CK(cudaMalloc(&dBi, (size_t) K * N));
+        CK(cudaMalloc(&dAi, (size_t) M * K));
+        CK(cudaMalloc(&dCi, (size_t) M * N * sizeof(int)));
+        CK(cudaMalloc(&dCf, (size_t) M * N * sizeof(float)));
+        CK(cudaMemcpy(dBi, hBi, (size_t) K * N, cudaMemcpyHostToDevice));
+        {   signed char *a8 = (signed char *) malloc((size_t) M * K);
+            for (size_t i = 0; i < (size_t) M * K; ++i) a8[i] = (signed char) (int) lrintf(hW[i] * 127.0f);
+            CK(cudaMemcpy(dAi, a8, (size_t) M * K, cudaMemcpyHostToDevice)); free(a8); }
+
+        /* DP4A: 16x16 thread blocks */
+        dim3 blk(16, 16);
+        dim3 grd((N + 15) / 16, (M + 15) / 16);
+        double best_dp = 1e9;
+        for (int r = 0; r < 10; ++r) {
+            CK(cudaEventRecord(e0));
+            gemm_i8_dp4a<<<grd, blk>>>(dAi, dBi, dCf, N);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_dp) best_dp = ms;
+        }
+        CK(cudaGetLastError());
+        /* IMMA: one warp per 16x16 tile */
+        dim3 grid(N / 16, M / 16);
+        double best_tc = 1e9;
+        for (int r = 0; r < 10; ++r) {
+            CK(cudaEventRecord(e0));
+            gemm_tc_i8<<<grid, 32>>>(dAi, dBi, dCi, N);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_tc) best_tc = ms;
+        }
+        CK(cudaGetLastError());
+        const double macs_i = (double) M * K * N;
+        printf("  N=%4d  DP4A (4/lane, no TC) : %8.4f ms  %7.2f TFLOP/s  %6.1f G weights/s\n",
+               N, best_dp, 2 * macs_i / best_dp / 1e9, macs_i / best_dp / 1e9);
+        printf("  N=%4d  IMMA (int8 tensor)   : %8.4f ms  %7.2f TFLOP/s  %6.1f G weights/s\n",
+               N, best_tc, 2 * macs_i / best_tc / 1e9, macs_i / best_tc / 1e9);
+        free(hBi); CK(cudaFree(dBi)); CK(cudaFree(dAi)); CK(cudaFree(dCi)); CK(cudaFree(dCf));
+    }
+
+    /* ---- device bandwidth, so the GEMM numbers have a ceiling ---- */
+    {
+        enum { BW_N = 64u << 20 };   /* 256 MB each way */
+        float4 *a4, *b4;
+        CK(cudaMalloc(&a4, (size_t) BW_N));
+        CK(cudaMalloc(&b4, (size_t) BW_N));
+        double best_bw = 1e9;
+        const int nb = BW_N / 16, nt = 256;
+        for (int r = 0; r < 20; ++r) {
+            CK(cudaEventRecord(e0));
+            bw_copy<<<(nb + nt - 1) / nt, nt>>>(a4, b4, nb);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); if (ms < best_bw) best_bw = ms;
+        }
+        CK(cudaGetLastError());
+        printf("\ndevice copy 256 MB each way: %.3f ms  -> %.1f GB/s read+write (%.0f GB/s each direction)\n",
+               best_bw, 2.0 * BW_N / best_bw / 1e6, BW_N / best_bw / 1e6);
+        CK(cudaFree(a4)); CK(cudaFree(b4));
     }
 
     /* correctness: the f16 matvec must reproduce a CPU dot, or none of the timing above means anything */
