@@ -493,9 +493,69 @@ cc -O2 -Iinclude tools/f16_fidelity.c <objects> -o f16_fidelity
 | `tests/f16_oracle.c` | exhaustive 65536-pattern proof of the f16 <-> f32 pair, with FP cross-check |
 | `tests/f16_wide.c` | the ladder above binary32: f64, f128, slots, byte and word order |
 | `mut/` | mutated copies used to prove the gate can fail |
-| `tools/f16_bench.c` | throughput |
+| `tools/f16_bench.c` | throughput of the conversion itself (clz form vs loop form) |
+| `tools/f16_f16c_bench.c` | f16 slots on CPU: F16C widening across the cache boundary (`make bench-f16c`) |
+| `tools/f16_lane_bench.cu` | f16 packed lanes on GPU: HFMA2, tensor cores, and the PTX/JIT trap (`make bench-lane`) |
 
 ## 19. Licence
 
 WaefreBeorn Umbrella License v3.0 — see `LICENSE`. Not MIT. Prior art and provenance are in
 `THIRD_PARTY.md`; the section above on "is this new" is unchanged and still applies.
+
+## 20. Register within a register — what each target actually allows, measured
+
+The claim: pack the values into f16 lanes and one register does more work. It is true, and it is true for two
+different reasons on two different units, with a hard limit between them that is worth stating exactly.
+
+### GPU: packed f16 lanes, 1.93x on the decode shape
+
+RTX 5050 Laptop (sm_120), CUDA 12.0 toolchain, PTX JIT'd by the driver. Same 1152 x 2304 down-expert matvec, same
+arithmetic, best of 300, timed with `cudaEvent` (`make bench-lane`):
+
+| path | ms | GB/s | vs f32 |
+|---|---|---|---|
+| f32 weights, f32 FMA | 0.1235 | 86.0 | 1.00x |
+| f16 weights, widened per element | 0.1298 | 40.9 | **0.95x** |
+| **f16 weights, HFMA2 (packed lanes)** | **0.0639** | 83.1 | **1.93x** |
+| wmma f16 in, f32 accumulate (64 tokens) | 0.0580 | — | 5.86 TFLOP/s |
+
+`HFMA2` is the register-within-a-register: one instruction, two fp16 multiply-adds per lane, so the same register
+does twice the arithmetic at the same bytes. It is also the only one of the three that pays at every working-set size.
+
+Two things it is easy to get wrong, both caught here by measurement:
+
+- **Widening per element is not packing.** The 0.95x row is the same f16 data converted one value at a time: it
+  halves the bytes read and gives nothing back, because the conversion cost equals the bandwidth saved.
+- **A launch that fails still synchronises "successfully".** With `-code=sm_80` (SASS for an architecture this GPU
+  does not have) every launch fails, `cudaDeviceSynchronize()` returns `cudaSuccess`, and the kernel writes nothing.
+  The first version of this bench therefore reported 50 TB/s and 1580 TFLOP/s — physically impossible on a 224 GB/s
+  part. It is caught by one row: `GPU 573.187073 vs CPU 573.186908 (relative 2.88e-07)`. Check `cudaGetLastError`
+  after every launch, carry PTX (`-code=compute_80`) so the driver can JIT, and verify a row against a CPU dot
+  before believing any timing.
+
+### CPU: F16C converts, it does not compute
+
+`F16C` gives `vcvtph2ps` (eight halves to eight floats, one instruction) and `vcvtps2ph` (the pack direction). There
+is **no packed fp16 add or multiply** on x86 before AVX512-FP16, and this CPU reports no AVX-512 at all. So on the
+CPU the claim narrows to: f16 slots halve the bytes, if the loop is vectorised so widening is one instruction per
+eight weights.
+
+| working set | f32 | f16 slots | ratio |
+|---|---|---|---|
+| 10.6 MB (L3-resident) | 17.46 G weights/s (69.9 GB/s) | 17.72 (35.4 GB/s) | **1.01x** |
+| 37.7 MB (DRAM) | 6.70 (26.8 GB/s) | 9.40 (18.8 GB/s) | **1.40x** |
+| 151.0 MB (DRAM) | 5.85 (23.4 GB/s) | 8.61 (17.2 GB/s) | **1.47x** |
+
+The cache boundary is the whole story, and it explains the 1.30x in section 14 as the same effect measured on a
+larger tensor: **inside L3 the bytes are not the constraint, so halving them buys nothing and the extra convert
+costs what it saves; past L3 the ratio climbs to 1.4-1.5x.** Decode streams a 7.9 GiB model per token, so the
+DRAM row is the one that describes inference. Packing costs 1.2-1.7 G elements/s at load time (`vcvtps2ph`), so a
+full re-encode is minutes on one core — a one-off, not a runtime cost.
+
+### The honest summary of "everything goes in the fast f16 tensor hole"
+
+- **GPU**: yes, literally. Packed lanes are 1.93x, and the tensor-core path is a separate, larger multiplier.
+- **CPU**: f16 is a byte-width trick, worth 1.4-1.5x while the model is streamed from DRAM, and worth nothing once
+  a tile is in cache. There is no register-within-a-register on this silicon; that needs AVX512-FP16 or a GPU.
+- **Fidelity**: the f16 slot path agrees with the f32 path to 4.26e-07 on a full dot (weights and activations
+  rounded), inside the half-ulp ceiling of 4.88e-04 that section 14 already proves over every pattern.

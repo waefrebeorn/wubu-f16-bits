@@ -44,6 +44,23 @@ tools/f16_bench: tools/f16_bench.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_bench.c
 
 clean:
-	rm -rf tests/f16_oracle tests/f16_wide mut tools/f16_bench
+	rm -rf tests/f16_oracle tests/f16_wide mut tools/f16_bench tools/f16_f16c_bench tools/f16_lane_bench
 
-.PHONY: test mutants demo bench clean
+.PHONY: test mutants demo bench bench-f16c bench-lane clean
+
+# "f16 as a register within a register", measured per target. Two separate claims:
+#   CPU: f16 SLOTS + vcvtph2ps -- pays only when the working set leaves cache (0.99x in L3, 1.40-1.50x in DRAM).
+#   GPU: f16 PACKED LANES (HFMA2) -- pays everywhere the loop is f16-native (1.95x measured on the decode matvec).
+bench-f16c: tools/f16_f16c_bench
+	@./tools/f16_f16c_bench 1152
+	@./tools/f16_f16c_bench 16384
+
+tools/f16_f16c_bench: tools/f16_f16c_bench.c src/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -march=native -I src -D_POSIX_C_SOURCE=200809L -o $@ tools/f16_f16c_bench.c -lm
+
+# Needs nvcc; -code=compute_80 emits PTX for the driver to JIT, because CUDA 12.0 predates sm_120 and a SASS-only
+# binary fails with "no kernel image is available" while cudaDeviceSynchronize still reports success.
+bench-lane:
+	@command -v nvcc >/dev/null || { echo "nvcc not installed: GPU lane bench skipped"; exit 0; }
+	nvcc -O3 -arch=compute_80 -code=compute_80 -o tools/f16_lane_bench tools/f16_lane_bench.cu
+	@./tools/f16_lane_bench
