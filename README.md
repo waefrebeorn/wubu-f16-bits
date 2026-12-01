@@ -32,15 +32,15 @@ have made it false. Where a claim failed, the failure is kept.
 | 151.0 MB (DRAM) | 5.85 | 8.63 | **1.47x** |
 
 **GPU, the plexing survey** (RTX 5050 Laptop, sm_120; same 1152 x 2304 decode matvec, best of 300, verified against a
-CPU dot at 2.88e-07):
+CPU dot at 2.88e-07, and re-run: 3.31x / 1.94x / 6.12 TFLOP/s -- the spread across runs is shown, not hidden):
 
 | packing | instruction | ms | vs f32 |
 |---|---|---|---|
 | f32, 1 value/lane | `FFMA` | 0.1235 | 1.00x |
 | f16, widened per element | `F2F` + `FFMA` | 0.1298 | **0.95x** |
 | f16, 2 values/lane | `HFMA2` | 0.0639 | **1.93x** |
-| int8, 4 values/lane | `DP4A` | 0.0375 | **3.29x** |
-| f16 tensor cores (N=256) | `HMMA` | — | 6.8 TFLOP/s |
+| int8, 4 values/lane | `DP4A` | 0.0373-0.0375 | **3.29x-3.31x** |
+| f16 tensor cores (N=256) | `HMMA` | — | 6.1-6.8 TFLOP/s |
 
 That is the honest answer to "which packing": on this part **int8 lanes beat f16 lanes**, 3.29x against 1.93x, because
 `DP4A` packs four values per lane *and* the weights are a quarter of f32's bytes. f16 remains the widest-supported
@@ -559,8 +559,8 @@ Measured on the decode matvec, 1152 x 2304, best of 300 with `cudaEvent`, one ro
 |---|---|---|---|---|
 | f32, 1 value/lane | `FFMA` | 0.1235 | 86.0 | 1.00x |
 | f16, widened per element | `F2F` + `FFMA` | 0.1298 | 40.9 | **0.95x** |
-| f16, 2 values/lane | `HFMA2` | 0.0639 | 83.1 | **1.93x** |
-| int8, 4 values/lane | `DP4A` | 0.0375 | 70.8 | **3.29x** |
+| f16, 2 values/lane | `HFMA2` | 0.0635-0.0639 | 83 | **1.93x-1.94x** |
+| int8, 4 values/lane | `DP4A` | 0.0373-0.0375 | 71 | **3.29x-3.31x** |
 
 `HFMA2` is the literal register-within-a-register: one instruction, two products per lane. It is *not* the fastest
 packing here. `DP4A` wins because both effects compound — twice the MACs per instruction *and* four times fewer bytes —
@@ -572,9 +572,9 @@ single-token decode cannot):
 
 | batch N | ms | TFLOP/s |
 |---|---|---|
-| 16 | 0.0192 | 4.4 |
-| 64 | 0.0580 | 5.9 |
-| 256 | 0.2241 | 6.8 |
+| 16 | 0.0189-0.0192 | 4.4-4.5 |
+| 64 | 0.0580-0.0581 | 5.85-5.9 |
+| 256 | 0.2222-0.2241 | 6.1-6.8 |
 
 That kernel is deliberately simple — one warp per 16x16 output tile, `wmma` straight from global memory, no
 shared-memory staging, so A is re-read for every N tile. Treat 6.8 TFLOP/s as a floor and a shape, not the part's
