@@ -32,7 +32,8 @@ have made it false. Where a claim failed, the failure is kept.
 | 151.0 MB (DRAM) | 5.85 | 8.63 | **1.47x** |
 
 **GPU, the plexing survey** (RTX 5050 Laptop, sm_120; same 1152 x 2304 decode matvec, best of 300, verified against a
-CPU dot at 2.88e-07, and re-run: 3.31x / 1.94x / 6.12 TFLOP/s -- the spread across runs is shown, not hidden):
+CPU dot at 2.88e-07). Two independent runs are shown as a range, because a single timing reading on this box is not a
+number:
 
 | packing | instruction | ms | vs f32 |
 |---|---|---|---|
