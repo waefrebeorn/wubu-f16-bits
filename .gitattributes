@@ -1,0 +1,10 @@
+# Shell scripts must keep LF endings. Git's autocrlf would otherwise rewrite build.sh to CRLF on
+# checkout (the warning seen when committing it), and a CRLF shell script fails on Linux/macOS with
+# "bad interpreter: /bin/bash^M" -- a breakage that would only appear on someone else's machine.
+*.sh text eol=lf
+
+# C sources and headers: normalise to LF in the repository, native endings in the working tree.
+*.c    text
+*.h    text
+*.cu   text
+Makefile text
