@@ -132,6 +132,10 @@ int main(void)
     printf("  outputs identical               : %s (%zu differing cells)\n", fdiff ? "NO" : "yes", fdiff);
     printf("  throughput, fused               : %.1f M weights/s\n", elems / fus_s / 1e6);
 
+    printf("\nNumbers above are toolchain-specific: the fusion ratio flips sign between -O2 and -O3 on the same\n"
+           "machine (0.46x-0.82x at -O2, 1.42x-1.70x at -O3). Quote the flags with any figure taken from here, and\n"
+           "see MACHINE_VALIDATION.md for a second compiler that reproduces the correctness but not the speed.\n");
+
     free(v); free(a); free(b); free(q2); free(out_buf); free(out_fus); free(tmp);
     return (diff || fdiff) ? 1 : 0;
 }

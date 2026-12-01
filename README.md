@@ -262,11 +262,32 @@ divides bytes, and the shared format is what lets one packed model reach either.
    the exponent: `r = (m + 0x0FFF + ((m >> 13) & 1)) >> 13`. No compare, no conditional increment. 3.99 → 0.82 ns/value
    on weights in [-1,1]. *The first measurement said 0.85x — slower* — because uniform random bit patterns put only ~12%
    of values inside f16's normal range and the guard mispredicted constantly. That run measured the benchmark.
-2. **Eight-wide packing — 3.38x.** 1.787 → 0.529 ns/element, identical for all fourteen formats.
-3. **Fused decode-and-pack — 1.21x-1.52x** on Q2_0 (1.05-1.09 → 0.72-0.89 ns/weight, 1129-1397 M weights/s), outputs
-   bit-identical. Decoding to an f32 buffer and reading it back costs 256 bytes per 64-weight block; fusing keeps eight
-   values in registers for one `vcvtps2ph`. At ~1.3 G weights/s a 26 G-parameter model re-encodes in ~20 s on one core.
+2. **Eight-wide packing — positive everywhere, 1.25x-3.35x, and the number is toolchain-specific.** Measured at
+   `-O3 -march=native` (gcc 13, this machine): 2.81x-3.35x. At `-O2 -march=native`: 2.29x-2.78x. On mingw-w64
+   gcc 16.1 `-O2`, reported independently: **1.25x**. At plain `-O2` with no `-mf16c` there is no F16C path at all —
+   `WUBU_F16_HAVE_F16C` is 0 — so the "eight-wide" loop there is unrolled scalar, which is what 1.62x measures.
+3. **Fusing decode with pack — and the sign of this one is not stable.** Decoding to an f32 buffer and reading it back
+   costs 256 bytes per 64-weight block; fusing keeps eight values in registers for one `vcvtps2ph`. Whether that pays
+   turns out to be a codegen question, measured on one machine and one compiler:
+
+   | flags | buffered | fused | ratio |
+   |---|---|---|---|
+   | `-O3 -march=native` | 1.05-1.09 ns/w | 0.72-0.89 ns/w | **1.42x-1.70x faster** |
+   | `-O2 -march=native` | 1.27-4.72 ns/w | 1.59-3.33 ns/w | **0.46x-0.82x — slower** |
+   | mingw-w64 gcc 16.1 `-O2` (other machine) | 4.573 ns/w | 5.304 ns/w | **0.86x — slower** |
+
+   So it is not a portable win and is no longer claimed as one. Outputs are cell-identical in every case, and the
+   round trip it removes is real; a compiler that keeps the block in registers can also remove it, which is why `-O2`
+   loses and `-O3` wins. Reported as a codegen-dependent effect with the flags attached, and `docs`-style honesty
+   about direction beats a headline.
 4. **A UB bug the compiler caught.** `for (; i + 8 <= n; i += 8)` overflows `size_t`; the bound is `n - i >= 8` now.
+
+**Independently reproduced on a second machine** (AMD Ryzen 5 3600, Windows 11, mingw-w64 gcc 16.1, no `make`):
+every correctness gate passes — 65536-pattern oracle, both lane paths, all 14 formats, and both all-2^32 proofs — and
+the branchless encoder's distribution asymmetry reproduces exactly (3.33x on weights in range, 0.84x on uniform bit
+patterns). The two speed figures above did **not** reproduce there, which is what forced the flag columns: see
+`MACHINE_VALIDATION.md`. A correctness claim survives a second toolchain; a timing claim has to name the one it came
+from.
 
 ---
 
