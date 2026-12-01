@@ -653,7 +653,58 @@ arithmetic, not a hazard — printing it as one made twelve healthy formats look
 **The direction, again:** f16 slots are 1.75x-10.24x *larger* than the quantised source. f16 is not a compression of
 IQ2_XXS; it is a simplification of the runtime, and it is paid for in bytes.
 
-## 22. Conversion optimisations, found by measuring
+## 22. Register packing and precision are two axes, not one
+
+The temptation is to argue about formats. The measurements say the two questions are separable and both are real:
+
+- **Precision is the correctness contract.** What values a format can represent, and how far off a rounded answer may
+  be. That is proved exhaustively in this repository (all 65536 patterns, all 2^32 inputs, the half-ulp ceiling), and a
+  packing choice never rescues it: a fast packing of the wrong number is still the wrong number.
+- **Packing is the time contract.** How many values one instruction moves and how many cycles it takes. That is
+  measured in cycles below, and it never rescues a precision choice either.
+
+Register-resident arithmetic on this part (RTX 5050, sm_120: no memory traffic in the timed region, eight independent
+chains, operands from device memory so nothing folds — `make bench-regpack`):
+
+| dtype | instruction | val/reg | cyc/instr | **cyc/value** | G values/s | vs f32 | precision contract |
+|---|---|---|---|---|---|---|---|
+| f32 | `FFMA` | 1 | 0.84 | 0.836 | 6404 | 1.00x | 1/8/23, half-ulp 5.96e-08 |
+| f16 | `HFMA2` | 2 | 1.48 | **0.741** | 7230 | **1.13x** | 1/5/10, half-ulp 4.88e-04 |
+| bf16 | `HFMA2` | 2 | 1.48 | **0.741** | 7230 | **1.13x** | 1/8/7, half-ulp 3.91e-03 |
+| int8 | `DP4A` | 4 | 1.48 | **0.371** | 14443 | **2.26x** | 8-bit fixed, error set by scale |
+| int32 | `SHF` | 1 | 1.48 | 1.484 | 3609 | 0.56x | exact integer |
+
+Three things fall out of reading the table as two axes rather than one:
+
+1. **f16 and bf16 cost exactly the same cycles** (0.741/value, identical to three digits) and carry *different*
+   contracts: bf16 keeps f32's exponent range and gives up mantissa (7 bits, half-ulp 3.91e-03), f16 the reverse
+   (5-bit exponent, 10-bit mantissa, half-ulp 4.88e-04). **When the cost is equal, precision decides** — and there is
+   nothing to gain by arguing about which is "faster", because neither is.
+2. **int8 packs 4 per register and is genuinely 2.26x the f32 rate**, so when a workload's precision budget allows
+   8-bit fixed point, packing decides and the answer is not f16.
+3. **f16 lanes are only 1.13x f32 lanes on this part**, because `HFMA2` issues at half the rate of `FFMA` (1.48 vs
+   0.84 cycles). The 2x numbers people quote for fp16 are *tensor cores*, a different datapath — see section 24, where
+   f16 MMA measured 6.07 TFLOP/s and int8 MMA 11.93.
+
+**And the register table and the memory-bound table measure different things, which is why both are here.** In the
+decode matvec (section 0) f16 came out 1.93x because that loop is bandwidth-bound and the win is halved bytes; here,
+register-resident, the same packing is 1.13x because the win is instruction throughput. Neither number is wrong; they
+answer different questions, and a claim that quotes one as if it were the other is how format debates go astray.
+
+### Across accelerators
+
+The ladder is arch-specific, and that is the point of measuring rather than assuming:
+
+| part | f16 lanes | int8 lanes | f16 tensor cores | int8 tensor cores |
+|---|---|---|---|---|
+| sm_120 (RTX 5050, measured here) | 1.13x f32 | 2.26x f32 | 6.07 TFLOP/s | 11.93 TFLOP/s |
+| sm_75 (Turing 2080 Super, target of this design) | measured on that part with `-arch=compute_75` | — | the fast path | not the value proposition |
+| x86 AVX2 + F16C (measured) | fcvt only; 1.0x in L3, 1.4-1.6x in DRAM | no lane instruction (needs AVX512-VNNI) | n/a | n/a |
+
+`make bench-regpack` builds and runs the same table on whichever part you point it at; the numbers differ, the
+method does not.
+
+## 23. Conversion optimisations, found by measuring
 
 Three changes came out of this, each proved before it was believed.
 
@@ -714,7 +765,7 @@ At ~1.3 G weights/s a full 26 G-parameter model re-encodes in about 20 seconds o
 `-Waggressive-loop-optimizations` in the array helpers. The bound is now `n - i >= 8`. A header that ships UB in its
 vectorised path is a defect even when it works on realistic sizes.
 
-## 23. The same question as GPU GEMMs
+## 24. The same question as GPU GEMMs
 
 Batched, the packing question changes character: a decode matvec has no reuse, so bytes dominate, but a GEMM tiles the
 weights across the batch and the arithmetic datapath becomes the limit. Measured on the same 1152 x 2304 weights
@@ -751,7 +802,7 @@ So the split is not a compromise, it is what the numbers say: **decode belongs w
 RAM, streamed at 87% of its roofline), and **batched work belongs on the tensor cores**, where int8 plexing is worth
 2x f16 and the weights are read once and reused across the batch.
 
-## 22. Verdict
+## 25. Verdict
 
 - **CPU**: f16 slots are worth 1.4-1.6x while the model is streamed from DRAM, and nothing once a tile is in cache.
   There is no register-within-a-register on this silicon; that needs AVX512-FP16 or a GPU.
