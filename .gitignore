@@ -1,2 +1,3 @@
 tests/f16_oracle
 mut/
+tools/register_stack_census

@@ -101,6 +101,12 @@ tests/f16_f32_exhaustive: tests/f16_f32_exhaustive.c src/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -O3 -march=native -fopenmp -I src -o $@ tests/f16_f32_exhaustive.c -lm
 
 # Pack every format, and compare packed throughput against fused decode+pack.
+census: tools/register_stack_census
+	./tools/register_stack_census
+
+tools/register_stack_census: tools/register_stack_census.c
+	$(CC) $(CFLAGS) -o $@ $<
+
 pack-all: tools/f16_pack_all
 	@./tools/f16_pack_all
 

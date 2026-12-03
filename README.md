@@ -10,6 +10,12 @@ Three axes, each measured separately, because they are separable:
   table — and never rescued by a packing choice. A fast packing of the wrong number is still the wrong number.
 - **Packing is the time contract.** How many values one instruction moves and how many cycles it takes. Measured here
   on a GPU and a CPU, in cycles, and never rescued by a precision choice.
+
+Measured against a real engine (not a microbenchmark): `make census` prints the value counts per register, the bytes per
+group with scale metadata, and whether each group divides the row -- pinned to a running 26.07 B MoE engine's own `rb`
+values (`Q2_0` 324, `NVFP4` 648, `q8_K` 9x292) with a **374x** error recorded for the one case where a 256-element group
+did not divide a 1152-element row. Details in `MEASURED_IN_ENGINE.md`.
+
 - **Stacking is the memory contract.** How many values share a register, and therefore how many bytes a tensor costs.
   This is the axis that answers "how many blocks fit" before anything is allocated.
 
