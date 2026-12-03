@@ -1,15 +1,17 @@
-# wubu-f16-bits
+# WuBu Register Stacking
 
-**One 16-bit cell, every float width in and out of it — and the measurements that say when packing that cell is worth
-anything.**
+**Repository `wubu-register-stacking` (formerly `wubu-f16-bits`). One 16-bit cell, every float width in and out of it,
+and the register-stacking counts that decide how much of a memory budget a tensor actually spends.**
 
-Two axes, measured separately, because they are separable:
+Three axes, each measured separately, because they are separable:
 
 - **Precision is the correctness contract.** What a value can be, and how far a rounded answer may be off. Proved here
   exhaustively — all 65536 f16 patterns both directions, all 2³² f32 inputs through both encoders, a 14-format slot
   table — and never rescued by a packing choice. A fast packing of the wrong number is still the wrong number.
 - **Packing is the time contract.** How many values one instruction moves and how many cycles it takes. Measured here
   on a GPU and a CPU, in cycles, and never rescued by a precision choice.
+- **Stacking is the memory contract.** How many values share a register, and therefore how many bytes a tensor costs.
+  This is the axis that answers "how many blocks fit" before anything is allocated.
 
 The library itself is the first axis: `f16 ↔ f32`, `f16 ↔ f64`, `f16 ↔ f128`, a container mode that carries arbitrary
 128-bit payloads through 16-bit cells exactly, and a lane-packing layer that is bit-identical to the integer path. All
@@ -390,7 +392,54 @@ that is what building `tests/f16_lanes.c` twice establishes.
 
 ---
 
-## 11. Files
+## 11. Register stacking: the counts
+
+Elements that share a register, by stack and register width. `stack` is the element width; `per word` is the hardware
+truth (a 32-bit word holds 32/bits values); the two wider columns are the same table scaled to a 128-bit vector register
+and a 512-bit register. Every count below is integer arithmetic on the width — nothing here depends on the value.
+
+| stack | per 32-bit word | per 128-bit register | per 512-bit register |
+|---|---|---|---|
+| f32 | 1 | 4 | 16 |
+| f16 | 2 | 8 | **32** |
+| i8 | 4 | **16** | 64 |
+| i4 | **8** | 32 | 128 |
+
+Those three bolded cells are the stacking counts: **int4 holds 8**, **int8 holds 16**, **f16 holds 32** — each at the
+register width where that format is normally packed (i4 fills a word, i8 fills a 128-bit register, f16 fills a 512-bit
+register). The important consequence is not the constant, it is that the same tensor costs a different number of bytes
+per stack, so **choosing a stack is choosing a memory budget**:
+
+- A byte budget is `ceil(elems / per_word) * 4`. A partial word is still a word — rounding element counts down is the
+  bug that makes a budget look satisfied and then OOMs.
+- Scale/metadata is not free and is not in that formula: a packed tensor carries one scale per quant group, and it must
+  be added with the same rounding or the number is a lower bound wearing an exact number's clothes.
+- The accounting side of this lives in **WuBuHIVE's `wb_pack`** (`wb_pack_bytes`, `wb_pack_slots_that_fit`), so a host
+  engine can ask "how many weight blocks fit in 1,536 MB" instead of discovering it via an allocator failure.
+
+### Measured in a real engine (WuBuMM H3, 2026-12-03)
+
+One hive slot layout of 385,351,680 elements, priced by this table:
+
+| stack | bytes/slot | two slots | fits in 1,536 MB |
+|---|---|---|---|
+| f16 | 735.0 MB | 1,470 MB | 2 slots |
+| i8 | 367.5 MB | 735 MB | 4 slots |
+| i4 | 183.8 MB | 367.5 MB | 8 slots |
+
+The engine's GEMM transients (a 13,190-token fc1 output alone is 756 MB in f32) are what overflows the same 8 GB card
+that holds these slots — which is why identical code behaves completely differently at i4 than at f16. Stack choice is
+a memory decision before it is a speed decision.
+
+### The hi/lo split is a stacking pattern, not a precision mode
+
+A f32 value carried as **two f16 cells** — `hi = f16(x)`, `lo = f16(x - hi)`, three-term GEMM — recovers ~f32 accuracy
+(input rel err 8.2e-8, GEMM max rel err 4.0e-7 over K=5376) at f16 tensor-core rates. It is two cells per value, so it
+costs exactly what the f16 row of the table says twice over. Whether it *pays* is a throughput question and was measured:
+3 f16 GEMMs break even against 1 f32 GEMM at f16 >= 8.88 TFLOPS. Below that it loses; the stacking is correct and the
+kernel is not fast enough yet.
+
+## 12. Files
 
 | file | what it is |
 |---|---|
@@ -410,7 +459,7 @@ that is what building `tests/f16_lanes.c` twice establishes.
 
 ---
 
-## 12. Is this new? No — and the licence says so too
+## 13. Is this new? No — and the licence says so too
 
 Prior art and what was *not* copied: [THIRD_PARTY.md](THIRD_PARTY.md). In short: **"Half to float done quick"** (Fabian
 Giesen, 2012), **Imath `half.h`** (BSD-3), **`x448/float16`** (MIT), **`half.sourceforge.net`**, and **llama.cpp's
@@ -426,8 +475,9 @@ Not claimed: a new algorithm; being faster than `F16C` (it is not — `vcvtph2ps
 never beats it); or a parity guarantee in both directions (widening is exact, narrowing is inexact because rounding
 belongs to the format).
 
-## 13. Licence
+## 14. Licence
 
 **WaefreBeorn Umbrella License v3.0** (`WaefreBeorn-Umbrella-3.0`) — see [LICENSE](LICENSE). Not MIT; an earlier revision
 of this file said it was and was corrected. Free for individuals, small businesses, governments, non-profits and
 education, with commercial-actor terms in the text.
+
